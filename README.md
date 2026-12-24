@@ -122,8 +122,9 @@ A failed continuation (an error message, a non-`none` error class, or a
 the trace on stderr. Its `result` is the failed row with the accumulated
 text. Error diagnostics redact recognized credentials in copied segment and
 result rows. If redaction depends on segment boundaries (for example, a
-credential spans two segments), all diagnostic segment text is replaced
-with `[redacted]`. Normal result output preserves the original text. A
+credential spans two segments), all diagnostic segment text and the
+accumulated result text are replaced with `[redacted]` (fail-closed:
+the joined scrub may catch a different secret and miss the split one). Normal result output preserves the original text. A
 continuation send/wait failure also exits 1; if the turn was
 accepted but its wait failed, the trace includes its ID and a `null` stop
 reason, but no row for it. First-turn result retrieval is unchanged: a

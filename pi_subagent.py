@@ -233,10 +233,10 @@ def resume_diagnostics(segments, unobserved_turn_id=None, *, include_result=Fals
         # of its own might contain part of the credential.
         for row in diagnostics["segments"]:
             row["text"] = "[redacted]"
-        # A label can also be recognizable only at the start of a segment.
-        # If the joined scrub missed it, don't expose the original join.
-        if joined == original:
-            joined = redact_diagnostic(per_segment)
+        # The joined scrub may catch a different (ordinary) secret while
+        # missing the boundary-split one, so the aggregate view is not
+        # proven safe either. Fail closed on both views; metadata stays.
+        joined = "[redacted]"
     if include_result:
         diagnostics["result"] = dict(diagnostics["segments"][-1], text=joined)
     elif result is not None:

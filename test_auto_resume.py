@@ -348,10 +348,25 @@ class AutoResumeTest(unittest.TestCase):
                     self.send('--max-resumes', '2')
                 details = err.exception.details
                 self.assertEqual([row['text'] for row in details['segments']], ['[redacted]'] * 2)
-                self.assertEqual(details['result']['text'], joined)
+                self.assertEqual(details['result']['text'], '[redacted]')
                 self.assertNotIn(right, json.dumps(details))
                 self.assertEqual(details['resumed_turn_ids'], ['T2'])
                 self.assertEqual([row['text'] for row in self.responses], [left, right])
+
+    def test_mixed_boundary_and_ordinary_secret_mask_both_views(self):
+        # R2 counterexample: boundary-split api_key in segment 1 plus an
+        # ordinary password line in segment 2. The joined scrub catches
+        # only the password; neither view may expose the first credential.
+        segments = [dict(turn_id='T1', stopReason='max_tokens', text='api_'),
+                    dict(turn_id='T2', stopReason='error', error_class='rate_limit_429',
+                         text='key=fixture-boundary-value\npassword=fixture-ordinary-value\n')]
+        details = wrapper.resume_diagnostics(segments, include_result=True)
+        self.assertEqual([row['text'] for row in details['segments']], ['[redacted]'] * 2)
+        self.assertEqual(details['result']['text'], '[redacted]')
+        self.assertNotIn('fixture-', json.dumps(details))
+        self.assertEqual(details['resumed_turn_ids'], ['T2'])
+        self.assertEqual(segments[1]['text'],
+                         'key=fixture-boundary-value\npassword=fixture-ordinary-value\n')
 
     def test_diagnostics_keep_unaffected_segment_text(self):
         for text, expected in (('token=fixture-inside', 'token=[redacted]'), ('partial output', 'partial output')):
@@ -396,7 +411,7 @@ class AutoResumeTest(unittest.TestCase):
                 wrapper.run(*args, max_resumes=2)
         details = err.exception.details
         self.assertEqual([row['text'] for row in details['segments']], ['[redacted]'] * 2)
-        self.assertEqual(details['result']['text'], 'part1api_key=[redacted]\n')
+        self.assertEqual(details['result']['text'], '[redacted]')
         self.assertNotIn('fixture-success', json.dumps(details))
         self.assertEqual(details['resumed_turn_ids'], ['T2'])
         self.assertTrue(details['completed_successfully'])

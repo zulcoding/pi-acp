@@ -73,8 +73,9 @@ Rules:
 - Failed or blocked continuations exit 1 with JSON diagnostics and the
   trace on stderr. If the failed row was retrieved, `result` includes the
   accumulated text. Error diagnostics redact recognized credentials in
-  copied rows and may replace all diagnostic segment text with `[redacted]`
-  when a secret crosses segment boundaries. Normal output preserves the
+  copied rows and may replace all diagnostic segment and accumulated
+  result text with `[redacted]` when a secret crosses segment boundaries
+  (fail-closed on both views). Normal output preserves the
   original text. First-turn retrieval behavior is unchanged even if the
   row reports an error; a zero or omitted limit adds no resume trace.
 - One writer per session; one subagent per task, disjoint cwd/worktree per parallel lane.
