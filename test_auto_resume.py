@@ -368,6 +368,20 @@ class AutoResumeTest(unittest.TestCase):
         self.assertEqual(segments[1]['text'],
                          'key=fixture-boundary-value\npassword=fixture-ordinary-value\n')
 
+    def test_three_turn_split_credential_masked_despite_prior_text(self):
+        # Earlier text glues onto the split label in the full join, so the
+        # full joined and per-segment scrubs both miss it; the suffix join
+        # from the split boundary recognizes it.
+        segments = [dict(turn_id='T1', stopReason='max_tokens', text='prior output'),
+                    dict(turn_id='T2', stopReason='max_tokens', text='api_'),
+                    dict(turn_id='T3', stopReason='error', error_class='rate_limit_429',
+                         text='key=fixture-three-turn-value\n')]
+        details = wrapper.resume_diagnostics(segments, include_result=True)
+        self.assertEqual([row['text'] for row in details['segments']], ['[redacted]'] * 3)
+        self.assertEqual(details['result']['text'], '[redacted]')
+        self.assertNotIn('fixture-', json.dumps(details))
+        self.assertEqual(details['resumed_turn_ids'], ['T2', 'T3'])
+
     def test_diagnostics_keep_unaffected_segment_text(self):
         for text, expected in (('token=fixture-inside', 'token=[redacted]'), ('partial output', 'partial output')):
             with self.subTest(text=text):

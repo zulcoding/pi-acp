@@ -227,15 +227,22 @@ def resume_diagnostics(segments, unobserved_turn_id=None, *, include_result=Fals
     diagnostics["segments"] = redact_secrets(segments)
     joined = redact_diagnostic(resume_result(segments)["text"])
     per_segment = resume_result(diagnostics["segments"])["text"]
-    if joined != per_segment:
+    # Earlier turn text can glue onto a split label in the full join
+    # ("prior output" + "api_" + "key=...") so both full views miss it.
+    # Check every suffix join too: a credential split at any boundary is
+    # recognizable from that boundary onward.
+    boundary_dependent = joined != per_segment or any(
+        redact_diagnostic(resume_result(segments[i:])["text"])
+        != resume_result(diagnostics["segments"][i:])["text"]
+        for i in range(1, len(segments)))
+    if boundary_dependent:
         # The two views can miss different credentials. Expose neither.
+        # The joined scrub may catch a different (ordinary) secret while
+        # missing the boundary-split one, so neither view is proven safe.
+        # Fail closed on both; metadata stays.
         joined = "[redacted]"
         for row in diagnostics["segments"]:
             row["text"] = "[redacted]"
-        # The joined scrub may catch a different (ordinary) secret while
-        # missing the boundary-split one, so the aggregate view is not
-        # proven safe either. Fail closed on both views; metadata stays.
-        joined = "[redacted]"
     if include_result:
         diagnostics["result"] = dict(diagnostics["segments"][-1], text=joined)
     elif result is not None:
