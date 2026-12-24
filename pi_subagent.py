@@ -427,7 +427,7 @@ def doctor_registry(repo):
             (expanded, effective_path))
 
 
-def doctor_adapter_found(candidate, remediation=None):
+def doctor_adapter_found(candidate, remediation=None, status='pass'):
     path = candidate.absolute()
     detail = str(path)
     # The executable path is the only registry-derived value we show. Withhold
@@ -437,7 +437,7 @@ def doctor_adapter_found(candidate, remediation=None):
             secret_key.search(key) and len(value) >= 8 and value in detail
             for key, value in os.environ.items()):
         detail = 'Adapter found; path withheld because it contains credential material.'
-    return doctor_check('adapter', 'pass', detail, remediation), path
+    return doctor_check('adapter', status, detail, remediation), path
 
 
 def doctor_adapter(repo, resolved):
@@ -456,7 +456,11 @@ def doctor_adapter(repo, resolved):
             candidate = Path(command)
             remediation = None
         if candidate.is_file() and os.access(candidate, os.X_OK):
-            return doctor_adapter_found(candidate, remediation)
+            # Repo-local fallback is installed but not discoverable by
+            # spawn until effective PATH includes it: warn, not pass,
+            # so programmatic readers can tell found from ready.
+            return doctor_adapter_found(candidate, remediation,
+                                        status='warn' if remediation else 'pass')
     except (OSError, RuntimeError, ValueError):
         pass  # Don't echo potentially sensitive paths in lookup errors.
     return doctor_check('adapter', 'fail', 'The configured adapter was not found or is not executable.',

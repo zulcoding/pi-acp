@@ -82,9 +82,11 @@ class DoctorTests(unittest.TestCase):
         ])
         return {row['name']: row for row in result['checks']}
 
-    def test_all_pass_with_repo_local_adapter_and_no_session_directory(self):
+    def test_repo_local_adapter_warns_until_on_effective_path(self):
         checks = self.run_doctor()
-        self.assertTrue(all(row['status'] == 'pass' for row in checks.values()))
+        self.assertTrue(all(row['status'] == 'pass' for name, row in checks.items()
+                            if name != 'adapter'))
+        self.assertEqual(checks['adapter']['status'], 'warn')
         self.assertEqual(checks['adapter']['detail'], str(self.adapter))
         self.assertIn('node_modules/.bin', checks['adapter']['remediation'])
         self.assertFalse((self.root / 'state').exists())
