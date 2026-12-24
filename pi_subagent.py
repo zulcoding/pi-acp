@@ -228,13 +228,15 @@ def resume_diagnostics(segments, unobserved_turn_id=None, *, include_result=Fals
     joined = redact_diagnostic(resume_result(segments)["text"])
     per_segment = resume_result(diagnostics["segments"])["text"]
     # Earlier turn text can glue onto a split label in the full join
-    # ("prior output" + "api_" + "key=...") so both full views miss it.
-    # Check every suffix join too: a credential split at any boundary is
-    # recognizable from that boundary onward.
+    # ("prior output" + "api_" + "key=...") so both full views miss it,
+    # and a later segment can break a record that ended mid-stream.
+    # Check every contiguous span join: a credential split at any
+    # boundary is recognizable in the span that contains exactly it.
     boundary_dependent = joined != per_segment or any(
-        redact_diagnostic(resume_result(segments[i:])["text"])
-        != resume_result(diagnostics["segments"][i:])["text"]
-        for i in range(1, len(segments)))
+        redact_diagnostic(resume_result(segments[i:j])["text"])
+        != resume_result(diagnostics["segments"][i:j])["text"]
+        for i in range(len(segments))
+        for j in range(i + 2, len(segments) + 1))
     if boundary_dependent:
         # The two views can miss different credentials. Expose neither.
         # The joined scrub may catch a different (ordinary) secret while

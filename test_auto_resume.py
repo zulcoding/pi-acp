@@ -383,6 +383,21 @@ class AutoResumeTest(unittest.TestCase):
         self.assertNotIn('fixture-', json.dumps(details))
         self.assertEqual(details['resumed_turn_ids'], ['T2', 'T3'])
 
+    def test_span_credential_ending_before_final_segment_masked(self):
+        # Sol P2: credential record spans segments 1-3, final segment is
+        # an ordinary error tail; suffix-only checks can miss the span.
+        segments = [dict(turn_id='T1', stopReason='max_tokens', text='{"Author'),
+                    dict(turn_id='T2', stopReason='max_tokens',
+                         text='ization":"Bearer fixture-span-'),
+                    dict(turn_id='T3', stopReason='max_tokens', text='value"}'),
+                    dict(turn_id='T4', stopReason='error', error_class='rate_limit_429',
+                         text='HTTP 429: provider busy')]
+        details = wrapper.resume_diagnostics(segments, include_result=True)
+        self.assertEqual([row['text'] for row in details['segments']], ['[redacted]'] * 4)
+        self.assertEqual(details['result']['text'], '[redacted]')
+        self.assertNotIn('fixture-', json.dumps(details))
+        self.assertEqual(details['resumed_turn_ids'], ['T2', 'T3', 'T4'])
+
     def test_diagnostics_keep_unaffected_segment_text(self):
         for text, expected in (('token=fixture-inside', 'token=[redacted]'), ('partial output', 'partial output')):
             with self.subTest(text=text):
