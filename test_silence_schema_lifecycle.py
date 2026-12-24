@@ -537,6 +537,40 @@ class SchemaIntegrationTests(unittest.TestCase):
             for value in (*CREDENTIAL_MARKERS, 'fixture-A', 'theme=dark', 'fixture-C'):
                 self.assertNotIn(value, output)
 
+    def test_wrapper_continuation_429_exits_one_and_closes(self):
+        message = 'HTTP 429: provider busy'
+        source = harness.FAKE.replace("        ignore_cancel = prompt == 'ignore-cancel'", f"""
+        if prompt == 'original':
+            update('usage_update', used=1000, size=272000)
+            finish('max_tokens', 'first')
+            continue
+        if prompt == {wrapper.CONTINUE_PROMPT!r}:
+            update('agent_message_chunk', content=dict(type='text', text='partial2'))
+            send(id=rid, error=dict(code=429, message={message!r}))
+            pending = None
+            continue
+        ignore_cancel = prompt == 'ignore-cancel'""")
+        (self.root / 'fake.py').write_text(source)
+        proc = subprocess.run([sys.executable, str(WRAPPER), 'run', 'sol', '--name', 'task',
+                               '--cwd', str(self.root), '--prompt', 'original', '--timeout', '10',
+                               '--close', '--max-resumes', '2'],
+                              env=self.env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 1, (proc.stdout, proc.stderr))
+        self.assertEqual(proc.stdout, '')
+        out = json.loads(proc.stderr)
+        self.assertFalse(out['ok'])
+        self.assertEqual((out['error_class'], out['error']), ('rate_limit_429', message))
+        self.assertEqual(out['name'], 'task')
+        self.assertEqual(out['resume_count'], 1)
+        self.assertEqual(out['stop_reasons'], ['max_tokens', 'error'])
+        self.assertEqual(out['resumed_turn_ids'], [out['turn_id']])
+        self.assertEqual(out['turn_id'], out['segments'][1]['turn_id'])
+        self.assertEqual([row['text'] for row in out['segments']], ['1:first', 'partial2'])
+        self.assertEqual(out['result'], dict(out['segments'][1], text='1:firstpartial2'))
+        self.assertFalse(out['resume_exhausted'])
+        self.assertFalse(out['completed_successfully'])
+        self.assertTrue(self.call('status', 'task')['adapter_cleanup_confirmed'])
+
     def test_close_cli_keeps_primary_and_secondary_diagnostics(self):
         state = {'status': 'error', 'terminal_error': {'message': 'provider busy', 'error_class': 'rate_limit_429'},
                  'error_class': 'rate_limit_429', 'last_error': 'provider busy',

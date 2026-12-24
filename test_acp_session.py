@@ -269,12 +269,12 @@ class SessionTests(unittest.TestCase):
         info, = self.call('status', 'task')['pending_permissions']
         self.assertEqual(info['turn_id'], first)
         first_token = info['decision_tokens']['approve']
-        self.call('permission', 'task', '--request-id', 'perm', '--decision', 'approve', '--token', first_token)
+        self.call('permission', 'task', '--request-id', 'perm', '--decision', 'approve', '--token=' + first_token)
         self.assertEqual(self.call('wait', 'task', '--turn', first)['text'], '1:yes')
         second = self.send('permission')['turn_id']
         self.until(lambda: any(p['turn_id'] == second for p in self.call('status', 'task')['pending_permissions']))
         self.assertEqual(self.call('permission', 'task', '--request-id', 'perm', '--decision', 'approve',
-                                   '--token', first_token, check=False).returncode, 1)
+                                   '--token=' + first_token, check=False).returncode, 1)
         queued = self.send('queued')['turn_id']
         self.assertEqual(self.call('cancel', 'task', '--turn', first, check=False).returncode, 1)
         reply = self.call('cancel', 'task', '--turn', second)
@@ -329,7 +329,7 @@ class SessionTests(unittest.TestCase):
         self.assertEqual((info['request_id'], info['turn_id']), ('perm', turn))
         tokens = info['decision_tokens']
         self.assertEqual(set(tokens), {'approve', 'deny'})
-        self.call('permission', 'task', '--request-id', 'perm', '--decision', 'approve', '--token', tokens['approve'])
+        self.call('permission', 'task', '--request-id', 'perm', '--decision', 'approve', '--token=' + tokens['approve'])
         result = self.call('wait', 'task', '--turn', turn)
         self.assertTrue(result['completed_successfully'])
         self.assertEqual(result['text'], '1:yes')

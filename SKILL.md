@@ -42,6 +42,7 @@ Rules:
   develop work in a scoped repo/worktree. `astra` refuses `allow`.
   `deny` (the default) auto-denies requests. `ask` lets a monitor approve
   or deny with single-use tokens (timeout denies) and is not read-only.
+  Pass `--token=<token>` to `acp_session.py permission`, including the `=`.
 - Permission modes only govern ACP `session/request_permission` requests
   the adapter sends. Pi and the adapter run as your user; no mode is a
   sandbox or gates actions the adapter does not ask about. Use OS or
@@ -51,6 +52,25 @@ Rules:
   Never switch lanes mid-task.
 - Lane context caps at 272k tokens; on `context_blocked`, start a fresh
   session with a compacted brief instead of forcing the send.
-- One subagent per task, disjoint cwd/worktree per parallel lane.
+- `run` and `send --wait` accept `--max-resumes N` (0–3, default 0).
+  Only a clean `max_tokens` stop triggers a new delta prompt in the same
+  session. It tells the model to verify state and not repeat completed
+  actions. Lane and context checks still apply. Timeout can leave side
+  effects uncertain; cancellation, refusal, failures, context/lane blocks
+  and `max_turn_requests` never trigger a continuation.
+- Each continuation is a separate turn with its own timeout, not a
+  provider resumption token. Prior output re-enters context as billable
+  input (subject to provider caching/pricing), so the feature defaults off.
+- With a positive limit, read `resume_count`, `resumed_turn_ids`,
+  `stop_reasons` and the separate `segments` (including reported context
+  occupancy, not billing; `billed_cost` is `null`). `result.text` joins
+  segment text without a separator. Check `completed_successfully` from
+  the final segment; clean incomplete stops exit 0 with
+  `completed_successfully: false`, including `resume_exhausted` at the cap.
+- Failed or blocked continuations exit 1 with JSON diagnostics and the
+  trace on stderr. If the failed row was retrieved, `result` includes the
+  accumulated text. First-turn retrieval behavior is unchanged even if
+  the row reports an error; a zero or omitted limit adds no resume trace.
+- One writer per session; one subagent per task, disjoint cwd/worktree per parallel lane.
 - A sent brief is not a result: verify the returned turn against the
   actual diff/tests/CI before reporting done.

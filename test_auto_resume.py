@@ -1,0 +1,297 @@
+"""Offline continuation tests at the wrapper/daemon call boundary."""
+import io
+import json
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from unittest.mock import call, patch
+
+import pi_subagent as wrapper
+
+
+class AutoResumeTest(unittest.TestCase):
+    def setUp(self):
+        preset = wrapper.ROLES['sol']
+        self.state = dict(name='task', status='idle', agent='pi', role='sol', permission='deny',
+                          daemon_instance='daemon', model_effective=preset['model'], model_verified=True,
+                          model_audit=dict(model_verified=True, thought_level_verified=True),
+                          lane=dict(role='sol', instance='daemon', verified=True,
+                                    model=preset['model'], thought=preset['thought']))
+        self.responses = []
+        self.turns = []
+        mock = patch.object(wrapper, 'call', side_effect=self.daemon)
+        self.cli_call = mock.start()
+        self.addCleanup(mock.stop)
+
+    def daemon(self, action, *args, **kwargs):
+        if action in ('status', 'start', 'close'):
+            return self.state
+        if action == 'send':
+            turn = f'T{len(self.turns) + 1}'
+            self.turns.append(call(action, *args, **kwargs))
+            return {'turn_id': turn}
+        if action == 'wait':
+            stop = self.responses[len(self.turns) - 1]
+            if isinstance(stop, wrapper.CallError):
+                raise stop
+            if isinstance(stop, dict):
+                return dict(role='assistant', turn_id=args[2], **stop)
+            use = len(self.turns) * 10
+            return dict(role='assistant', turn_id=args[2], stopReason=stop, text=f'part{len(self.turns)}',
+                        outcome={'max_tokens': 'incomplete', 'end_turn': 'completed'}.get(stop, stop),
+                        completed_successfully=stop == 'end_turn',
+                        error_class=stop if stop in ('context_blocked', 'lane_blocked', 'timeout') else 'none',
+                        usage=dict(before={'used': use, 'size': 272000}, after={'used': use + 8, 'size': 272000},
+                                   fresh_this_turn=True, billed_cost=None))
+        raise AssertionError(f'unexpected daemon action: {action}')
+
+    def cli(self, *args):
+        with patch('sys.argv', ['pi_subagent.py', *args]), redirect_stdout(io.StringIO()) as output:
+            wrapper.main()
+        return json.loads(output.getvalue())
+
+    def send(self, *args):
+        return self.cli('send', 'task', '--file', 'brief.md', '--wait', '--timeout', '10', *args)
+
+    def test_continue_then_complete(self):
+        self.responses = ['max_tokens', 'end_turn']
+        out = self.send('--max-resumes', '2')
+        self.assertEqual(self.turns[0], call('send', 'task', '--lane-instance', 'daemon', '--file', 'brief.md',
+                                            '--timeout', '10'))
+        continuation = self.turns[1].args
+        self.assertEqual(continuation[:5], ('send', 'task', '--lane-instance', 'daemon', '--prompt'))
+        self.assertEqual(continuation[6:], ('--timeout', '10'))
+        for fragment in ('output limit', 'Continue the task from where it stopped',
+                         'Do not repeat completed tool actions or side effects',
+                         'Verify the current state before any mutating action', 'If the task is already complete'):
+            self.assertIn(fragment, continuation[5])
+        self.assertEqual([step.args[0] for step in self.cli_call.call_args_list], ['status', 'send', 'wait'] * 2)
+        self.assertEqual(out['resume_count'], 1)
+        self.assertEqual(out['stop_reasons'], ['max_tokens', 'end_turn'])
+        self.assertEqual(out['resumed_turn_ids'], ['T2'])
+        self.assertEqual(out['turn_id'], out['result']['turn_id'])
+        self.assertEqual(out['turn_id'], 'T2')
+        self.assertEqual(out['result']['text'], 'part1part2')
+        self.assertEqual([row['text'] for row in out['segments']], ['part1', 'part2'])
+        self.assertEqual([(row['usage']['before']['used'], row['usage']['after']['used']) for row in out['segments']],
+                         [(10, 18), (20, 28)])
+        self.assertTrue(all(row['usage']['billed_cost'] is None for row in out['segments']))
+        self.assertEqual(out['result']['usage'], out['segments'][1]['usage'])
+        self.assertEqual(out['session']['context_used'], 28)
+        self.assertTrue(out['completed_successfully'])
+        self.assertFalse(out['resume_exhausted'])
+
+    def test_run_exhausts_cap_and_closes_once(self):
+        self.responses = ['max_tokens'] * 3
+        out = self.cli('run', 'sol', '--name', 'task', '--cwd', '.', '--prompt', 'original',
+                       '--timeout', '10', '--close', '--max-resumes', '2')
+        self.assertEqual([step.args[0] for step in self.cli_call.call_args_list],
+                         ['start', *(['status', 'send', 'wait'] * 3), 'close'])
+        self.assertEqual(out['resume_count'], 2)
+        self.assertEqual(out['stop_reasons'], self.responses)
+        self.assertEqual(out['resumed_turn_ids'], ['T2', 'T3'])
+        self.assertEqual(out['result']['outcome'], 'incomplete')
+        self.assertFalse(out['completed_successfully'])
+        self.assertTrue(out['resume_exhausted'])
+        self.assertIn('spawned', out)
+        self.assertIn('closed', out)
+
+    def test_does_not_resume_other_stops(self):
+        for stop in ('cancelled', 'refusal', 'error', 'context_blocked', 'lane_blocked', 'max_turn_requests',
+                     'timeout', 'end_turn'):
+            with self.subTest(stop=stop):
+                self.responses = [stop]
+                self.turns.clear()
+                out = self.send('--max-resumes', '3')
+                self.assertEqual(len(self.turns), 1)
+                self.assertEqual(out['stop_reasons'], [stop])
+                self.assertEqual(out['resume_count'], 0)
+                self.assertFalse(out['resume_exhausted'])
+
+    def test_failure_takes_precedence_over_max_tokens(self):
+        self.responses = [dict(stopReason='max_tokens', error_class='timeout', completed_successfully=False)]
+        out = self.send('--max-resumes', '3')
+        self.assertEqual(len(self.turns), 1)
+        self.assertEqual(out['error_class'], 'timeout')
+        self.assertFalse(out['resume_exhausted'])
+
+    def test_default_and_explicit_zero_keep_legacy_result(self):
+        self.responses = ['max_tokens']
+        for args in ((), ('--max-resumes', '0')):
+            with self.subTest(args=args):
+                self.turns.clear()
+                out = self.send(*args)
+                self.assertEqual(len(self.turns), 1)
+                self.assertEqual(out['result']['stopReason'], 'max_tokens')
+                self.assertFalse(out['completed_successfully'])
+                self.assertNotIn('resume_count', out)
+
+    def test_validation_before_any_acp_call(self):
+        for args in (('send', 'task', '--prompt', 'origin', '--wait', '--max-resumes', '4'),
+                     ('run', 'sol', '--name', 'task', '--cwd', '.', '--prompt', 'origin', '--max-resumes', '-1'),
+                     ('send', 'task', '--prompt', 'origin', '--max-resumes', '1'),
+                     ('send', 'task', '--prompt', 'origin', '--max-resumes', '0')):
+            with self.subTest(args=args), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as err:
+                self.cli(*args)
+            self.assertEqual(err.exception.code, 2)
+        self.cli_call.assert_not_called()
+
+    def test_direct_send_rejects_invalid_resume_options_before_side_effects(self):
+        cases = [(False, 1, 'requires --wait')]
+        cases += [(True, limit, 'between 0 and 3') for limit in (4, -1)]
+        cases += [(True, limit, 'must be an integer') for limit in (True, 1.5, '2')]
+        with patch.object(wrapper, 'send_once') as send_once:
+            for wait, limit, message in cases:
+                with self.subTest(wait=wait, limit=limit):
+                    with self.assertRaisesRegex(ValueError, message):
+                        wrapper.send('task', 'original', None, wait, 10, max_resumes=limit)
+                    send_once.assert_not_called()
+                    self.cli_call.assert_not_called()
+
+    def test_direct_run_rejects_invalid_resume_limits_before_side_effects(self):
+        with patch.object(wrapper, 'spawn') as spawn, patch.object(wrapper, 'send_once') as send_once:
+            for limit in (4, -1, True, 1.5, '2'):
+                with self.subTest(limit=limit):
+                    with self.assertRaises(ValueError):
+                        wrapper.run('sol', 'task', '.', 'deny', 'original', None, 10, True, max_resumes=limit)
+                    spawn.assert_not_called()
+                    send_once.assert_not_called()
+                    self.cli_call.assert_not_called()
+
+    def test_direct_send_allows_explicit_zero_without_wait(self):
+        out = wrapper.send('task', 'original', None, False, 10, max_resumes=0)
+        self.assertEqual([step.args[0] for step in self.cli_call.call_args_list], ['status', 'send'])
+        self.assertEqual(out['turn_id'], 'T1')
+        self.assertIsNone(out['completed_successfully'])
+        self.assertNotIn('resume_count', out)
+
+    def test_direct_run_allows_three_resumes(self):
+        self.responses = ['max_tokens'] * 4
+        out = wrapper.run('sol', 'task', '.', 'deny', 'original', None, 10, True, max_resumes=3)
+        self.assertEqual([step.args[0] for step in self.cli_call.call_args_list],
+                         ['start', *(['status', 'send', 'wait'] * 4), 'close'])
+        self.assertEqual(out['resume_count'], 3)
+        self.assertTrue(out['resume_exhausted'])
+
+    def test_failed_continuation_row_raises_with_trace(self):
+        cases = [
+            (dict(stopReason='error', error_class='rate_limit_429', error='HTTP 429: retry later'),
+             'rate_limit_429', 'HTTP 429: retry later'),
+            (dict(stopReason='end_turn', error_class='none', error='provider error'),
+             'adapter_error', 'provider error'),
+            (dict(stopReason='max_tokens', error_class='timeout'), 'timeout', 'max_tokens'),
+            (dict(stopReason='context_blocked', error_class='context_blocked', error='context headroom exhausted'),
+             'context_blocked', 'context headroom exhausted'),
+            (dict(stopReason='lane_blocked'), 'lane_blocked', 'lane_blocked'),
+        ]
+        for row, error_class, error in cases:
+            with self.subTest(row=row):
+                self.turns.clear()
+                self.responses = ['max_tokens', dict(row, text='partial2', completed_successfully=False)]
+                with self.assertRaises(wrapper.CallError) as raised:
+                    wrapper.send('task', 'original', None, True, 10, max_resumes=3)
+                details = raised.exception.details
+                self.assertEqual(len(self.turns), 2)
+                self.assertFalse(details['ok'])
+                self.assertEqual((details['error_class'], details['error']), (error_class, error))
+                self.assertEqual((details['name'], details['turn_id']), ('task', 'T2'))
+                self.assertEqual(details['resume_count'], 1)
+                self.assertEqual(details['resumed_turn_ids'], ['T2'])
+                self.assertEqual(details['stop_reasons'], ['max_tokens', row['stopReason']])
+                self.assertEqual([segment['text'] for segment in details['segments']], ['part1', 'partial2'])
+                self.assertEqual(details['result'], dict(details['segments'][1], text='part1partial2'))
+                self.assertFalse(details['completed_successfully'])
+                self.assertFalse(details['resume_exhausted'])
+
+    def test_clean_incomplete_continuation_returns_normally(self):
+        for stop in ('refusal', 'cancelled', 'max_turn_requests'):
+            with self.subTest(stop=stop):
+                self.turns.clear()
+                self.responses = ['max_tokens', stop]
+                out = self.send('--max-resumes', '3')
+                self.assertEqual(len(self.turns), 2)
+                self.assertTrue(out['ok'])
+                self.assertFalse(out['completed_successfully'])
+                self.assertFalse(out['resume_exhausted'])
+                self.assertEqual(out['stop_reasons'], self.responses)
+
+    def test_first_turn_error_row_keeps_retrieval_semantics(self):
+        self.responses = [dict(stopReason='error', error_class='rate_limit_429', error='HTTP 429: retry later',
+                               text='partial1', completed_successfully=False)]
+        for args in ((), ('--max-resumes', '0'), ('--max-resumes', '2')):
+            with self.subTest(args=args):
+                self.turns.clear()
+                out = self.send(*args)
+                self.assertEqual(len(self.turns), 1)
+                self.assertTrue(out['ok'])
+                self.assertFalse(out['completed_successfully'])
+                self.assertEqual(out['error_class'], 'rate_limit_429')
+                self.assertEqual(out['result']['error'], 'HTTP 429: retry later')
+                if args == ('--max-resumes', '2'):
+                    self.assertEqual(out['resume_count'], 0)
+                    self.assertFalse(out['resume_exhausted'])
+                else:
+                    self.assertNotIn('resume_count', out)
+
+    def test_replacement_daemon_is_not_prompted(self):
+        self.responses = ['max_tokens']
+        original = self.daemon
+
+        def replacement(action, *args, **kwargs):
+            if action == 'status' and self.turns:
+                return dict(self.state, daemon_instance='new', lane=dict(self.state['lane'], instance='new'))
+            return original(action, *args, **kwargs)
+
+        self.cli_call.side_effect = replacement
+        with self.assertRaises(wrapper.CallError) as err:
+            self.send('--max-resumes', '3')
+        self.assertEqual(len(self.turns), 1)
+        details = err.exception.details
+        self.assertEqual(details['error_class'], 'lane_blocked')
+        self.assertEqual(details['stop_reasons'], ['max_tokens'])
+        self.assertEqual(details['resume_count'], 0)
+        self.assertFalse(details['completed_successfully'])
+
+    def test_run_cleanup_failure_keeps_resume_trace_and_primary_result(self):
+        self.responses = ['max_tokens', 'context_blocked']
+        original = self.daemon
+
+        def close_fails(action, *args, **kwargs):
+            if action == 'close':
+                raise wrapper.CallError('cleanup timed out', error_class='timeout')
+            return original(action, *args, **kwargs)
+
+        self.cli_call.side_effect = close_fails
+        with self.assertRaises(wrapper.CallError) as err:
+            self.cli('run', 'sol', '--name', 'task', '--cwd', '.', '--prompt', 'original',
+                     '--close', '--max-resumes', '2')
+        details = err.exception.details
+        self.assertEqual([step.args[0] for step in self.cli_call.call_args_list],
+                         ['start', *(['status', 'send', 'wait'] * 2), 'close'])
+        self.assertEqual(details['stop_reasons'], self.responses)
+        self.assertEqual(details['resumed_turn_ids'], ['T2'])
+        self.assertEqual(details['result']['text'], 'part1part2')
+        self.assertEqual(details['error_class'], 'context_blocked')
+        self.assertEqual(details['cleanup_error_class'], 'timeout')
+        self.assertEqual(details['cleanup_error'], 'cleanup timed out')
+        self.assertFalse(details['completed_successfully'])
+
+    def test_wait_timeout_never_retries(self):
+        for prefix in ([], ['max_tokens']):
+            with self.subTest(prefix=prefix):
+                self.turns.clear()
+                self.responses = [*prefix, wrapper.CallError('wait timed out', error_class='timeout',
+                                                             status='wait_timeout')]
+                with self.assertRaises(wrapper.CallError) as err:
+                    self.send('--max-resumes', '3')
+                self.assertEqual(len(self.turns), len(prefix) + 1)
+                details = err.exception.details
+                self.assertEqual(details['error_class'], 'timeout')
+                self.assertEqual(details['turn_id'], f'T{len(self.turns)}')
+                if prefix:
+                    self.assertEqual(details['stop_reasons'], ['max_tokens', None])
+                    self.assertEqual(details['resumed_turn_ids'], ['T2'])
+                    self.assertFalse(details['completed_successfully'])
+
+
+if __name__ == '__main__':
+    unittest.main()
