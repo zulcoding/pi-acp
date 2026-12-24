@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import acp
 import pi_subagent as cli
 
 
@@ -192,12 +193,65 @@ class DoctorTests(unittest.TestCase):
         custom = self.root / 'custom-bin'
         custom.mkdir()
         self.executable(custom / 'pi-acp')
+        self.executable(custom / 'pi')  # Pi resolves on the same effective PATH
         self.adapter.unlink()
         self.write_registry(self.registry, ['pi-acp'], env={'PATH': '$DOCTOR_CUSTOM_BIN'})
         os.environ['DOCTOR_CUSTOM_BIN'] = str(custom)
         adapter = self.run_doctor()['adapter']
         self.assertEqual(adapter['status'], 'pass')
         self.assertEqual(adapter['detail'], str(custom / 'pi-acp'))
+
+    def test_pi_only_on_registry_path_passes_with_resolved_detail(self):
+        (self.bin / 'pi').unlink()  # absent from parent PATH
+        custom = self.root / 'custom-bin'
+        custom.mkdir()
+        self.executable(custom / 'pi')
+        self.write_registry(self.registry, ['pi-acp'], env={'PATH': '$DOCTOR_CUSTOM_BIN'})
+        os.environ['DOCTOR_CUSTOM_BIN'] = str(custom)
+        pi = self.run_doctor()['pi']
+        self.assertEqual(pi['status'], 'pass')
+        self.assertEqual(pi['detail'], str(custom / 'pi'))
+
+    def test_pi_only_on_parent_path_fails_when_registry_path_excludes_it(self):
+        # bin/pi exists on parent PATH, but the adapter child would not see it.
+        self.write_registry(self.registry, ['pi-acp'], env={'PATH': '/nonexistent-doctor-dir'})
+        pi = self.run_doctor(expected_exit=1)['pi']
+        self.assertEqual(pi['status'], 'fail')
+        self.assertIn('effective PATH', pi['detail'])
+        self.assertIn('effective PATH', pi['remediation'])
+
+    def test_pi_not_passed_from_parent_path_when_registry_invalid(self):
+        self.registry.write_text('not json', encoding='utf-8')
+        pi = self.run_doctor(expected_exit=1)['pi']
+        self.assertEqual(pi['status'], 'fail')
+        self.assertIn('Cannot verify Pi', pi['detail'])
+
+    def test_pi_path_with_known_credential_is_withheld(self):
+        os.environ['PROVIDER_TOKEN'] = 'private-pi-name'
+        custom = self.root / 'private-pi-name'
+        custom.mkdir()
+        self.executable(custom / 'pi')
+        self.write_registry(self.registry, ['pi-acp'], env={'PATH': str(custom)})
+        pi = self.run_doctor()['pi']
+        self.assertEqual(pi['status'], 'pass')
+        self.assertNotIn('private-pi-name', pi['detail'])
+        self.assertIn('path withheld', pi['detail'])
+
+    def test_client_info_name_and_package_version(self):
+        self.write_json(self.root / 'package.json', {'name': 'pi-acp', 'version': '9.9.9'})
+        with patch.object(acp, 'HERE', str(self.root)):
+            self.assertEqual(acp.client_info(), {'name': 'pi-acp', 'version': '9.9.9'})
+
+    def test_client_info_version_fallback(self):
+        with patch.object(acp, 'HERE', str(self.root)):
+            for content in (None, 'not json', '{"version": 42}', '{"version": "  "}'):
+                with self.subTest(content=content):
+                    package = self.root / 'package.json'
+                    if content is None:
+                        package.unlink(missing_ok=True)
+                    else:
+                        package.write_text(content, encoding='utf-8')
+                    self.assertEqual(acp.client_info(), {'name': 'pi-acp', 'version': '0.1.0'})
 
     def test_unqualified_default_models_warn_but_exit_zero(self):
         cli.ROLES['sol']['model'] = 'gpt-6.2-sol'

@@ -187,6 +187,19 @@ EVENT_MAP = dict(agent_message_chunk='message', agent_thought_chunk='thought',
                  session_info_update='session_info', usage_update='usage')
 
 
+def client_info():
+    version = '0.1.0'
+    try:
+        with open(os.path.join(HERE, 'package.json'), encoding='utf-8') as f:
+            data = json.load(f)
+        candidate = data.get('version') if isinstance(data, dict) else None
+        if isinstance(candidate, str) and candidate.strip() and '\x00' not in candidate:
+            version = candidate.strip()
+    except (OSError, ValueError, RecursionError):
+        pass
+    return dict(name='pi-acp', version=version)
+
+
 def load_registry():
     with open(os.environ.get('ACP_AGENTS_JSON', REGISTRY)) as f:
         return json.load(f)['agents']
@@ -547,7 +560,7 @@ class ACPClient:
     def initialize(self, timeout=120):
         init = self.request('initialize', dict(protocolVersion=1, clientCapabilities=dict(
             fs=dict(readTextFile=False, writeTextFile=False), terminal=False),
-            clientInfo=dict(name='muse-acp-layer', version='0.1.0')), min(timeout, 120))
+            clientInfo=client_info()), min(timeout, 120))
         self.capabilities = init.get('agentCapabilities') or {}
         meta = init.get('_meta') or {}
         steer_meta = meta.get('steering') or (self.capabilities.get('_meta') or {}).get('steering') or {}

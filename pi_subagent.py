@@ -427,17 +427,48 @@ def doctor_registry(repo):
             (expanded, effective_path))
 
 
-def doctor_adapter_found(candidate, remediation=None, status='pass'):
-    path = candidate.absolute()
-    detail = str(path)
+def doctor_path_detail(candidate, label):
+    detail = str(candidate.absolute())
     # The executable path is the only registry-derived value we show. Withhold
     # even that if it embeds a labeled credential or a known secret env value.
     secret_key = re.compile(r'token|secret|password|passwd|credential|api[_-]?key|authorization|cookie|private', re.I)
     if redact_diagnostic(detail) != detail or any(
             secret_key.search(key) and len(value) >= 8 and value in detail
             for key, value in os.environ.items()):
-        detail = 'Adapter found; path withheld because it contains credential material.'
-    return doctor_check('adapter', status, detail, remediation), path
+        detail = f'{label} found; path withheld because it contains credential material.'
+    return detail
+
+
+def doctor_adapter_found(candidate, remediation=None, status='pass'):
+    path = candidate.absolute()
+    return doctor_check('adapter', status, doctor_path_detail(path, 'Adapter'), remediation), path
+
+
+def doctor_pi(resolved):
+    install = ('Run npm install -g @earendil-works/pi-coding-agent, or install it locally '
+               '(npm install --no-save @earendil-works/pi-coding-agent) and add '
+               "node_modules/.bin to the adapter's effective PATH "
+               '(registry env PATH if set, else your PATH).')
+    if resolved is None:
+        # Spawn fails on an invalid registry before Pi resolution matters;
+        # never claim pass from the parent PATH alone.
+        return doctor_check('pi', 'fail',
+                            'Cannot verify Pi without a valid registry; Pi resolves on the '
+                            "adapter's effective PATH (registry env PATH if set, else your PATH).",
+                            'Fix agents.json or ACP_AGENTS_JSON first, then rerun doctor.')
+    _command, effective_path = resolved
+    # The adapter child inherits the registry env PATH (expanded) when set,
+    # else the parent PATH, and spawns `pi` from that PATH. Mirror it exactly
+    # so doctor cannot false-red or false-green on a different binary.
+    try:
+        found = shutil.which('pi', path=effective_path)
+    except (OSError, RuntimeError, ValueError):
+        found = None
+    if found and Path(found).is_file():
+        return doctor_check('pi', 'pass', doctor_path_detail(Path(found), 'Pi'))
+    return doctor_check('pi', 'fail',
+                        "Pi is not on the adapter's effective PATH "
+                        '(registry env PATH if set, else your PATH).', install)
 
 
 def doctor_adapter(repo, resolved):
@@ -546,11 +577,7 @@ def doctor():
         doctor_check('python', 'pass', 'Python meets the minimum (3.10).') if sys.version_info >= (3, 10) else
         doctor_check('python', 'fail', 'Python is older than 3.10.', 'Install and run with Python 3.10 or newer.'),
         doctor_node(),
-        doctor_check('pi', 'pass', 'Pi is on PATH.') if shutil.which('pi') else
-        doctor_check('pi', 'fail', 'Pi is not on PATH.',
-                     'Run npm install -g @earendil-works/pi-coding-agent, or install it locally '
-                     '(npm install --no-save @earendil-works/pi-coding-agent) and add '
-                     'node_modules/.bin to PATH.'),
+        doctor_pi(command),
         registry,
         adapter_check,
         doctor_adapter_version(repo, adapter),
