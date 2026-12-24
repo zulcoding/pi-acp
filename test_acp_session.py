@@ -183,7 +183,11 @@ class SessionTests(unittest.TestCase):
         self.env['ACP_SESSION_DIR'] = str(deep / 'sessions')
         self.path = deep / 'sessions' / 'task'
         self.assertGreater(len(str(self.path / 'control.sock').encode()), 100)
+        self.env['TMPDIR'] = '/tmp'
         self.start('--model', 'good')
+        # A later CLI process with a different TMPDIR must resolve the
+        # same fallback endpoint from session identity alone.
+        self.env['TMPDIR'] = str(self.root / 'elsewhere-tmp')
         self.assertEqual(self.send('hi', True)['text'], '1:hi')
         self.assertEqual(self.call('close', 'task')['lifecycle'], 'closed')
 

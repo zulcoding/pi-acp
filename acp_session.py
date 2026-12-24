@@ -57,19 +57,18 @@ def control_socket_path(path):
     """AF_UNIX sun_path is ~104 bytes on macOS, 108 on Linux. Session
     dirs under long temp/home paths (macOS /var/folders/...) overflow
     it and the daemon cannot bind. Fall back to a deterministic short
-    socket in the temp dir; clients validate owner+0600 before
+    socket in /tmp; clients validate owner+0600 before
     connecting, and the sticky temp dir prevents other users from
     unlinking or replacing it."""
     sock = path / 'control.sock'
     if len(str(sock).encode()) <= 100:
         return sock
     digest = hashlib.sha256(str(path).encode()).hexdigest()[:20]
-    name = f'pi-acp-{os.getuid()}-{digest}.sock'
-    for base in (Path(tempfile.gettempdir()), Path('/tmp')):
-        candidate = base / name
-        if len(str(candidate).encode()) <= 100:
-            return candidate
-    return Path('/tmp') / name
+    # Always /tmp, never tempfile.gettempdir(): TMPDIR differs between
+    # the daemon launch and later CLI processes (e.g. /tmp vs macOS
+    # /var/folders/.../T), and every process must resolve the same
+    # endpoint from session identity alone.
+    return Path('/tmp') / f'pi-acp-{os.getuid()}-{digest}.sock'
 
 
 def validate_private(path, kind, *modes):
