@@ -38,8 +38,14 @@ Rules:
 - Verification is fail-closed: model + thought must match the lane pin
   exactly, else nothing is prompted. Never relabel a lane that did not
   verify (e.g. never call `high` "max").
-- `--permission allow` only for develop work in a scoped repo/worktree.
-  The review lane refuses `allow`; default is `deny`.
+- `--permission allow` auto-approves eligible requests; use it only for
+  develop work in a scoped repo/worktree. `astra` refuses `allow`.
+  `deny` (the default) auto-denies requests. `ask` lets a monitor approve
+  or deny with single-use tokens (timeout denies) and is not read-only.
+- Permission modes only govern ACP `session/request_permission` requests
+  the adapter sends. Pi and the adapter run as your user; no mode is a
+  sandbox or gates actions the adapter does not ask about. Use OS or
+  container controls for hard isolation; worktrees are not a sandbox.
 - First send carries full context (files/diff, prior verdicts, CI,
   constraints); follow-ups in the same session send the delta only.
   Never switch lanes mid-task.

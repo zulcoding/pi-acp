@@ -87,10 +87,17 @@ python3 acp.py run pi --cwd /path/to/repo --model myprovider/some-model --prompt
   model, exact thought level, daemon instance, and permission mode against
   the session audit. Mismatch ⇒ error, no prompt sent. A lane that verified
   at spawn but drifts later blocks already-queued turns too.
-- **Review lane is read-only by construction.** `astra` refuses
-  `--permission allow`. Default permission everywhere is `deny`;
-  `--permission ask` surfaces tool-permission requests for a monitor to
-  approve/deny with single-use tokens (timeout denies).
+- **The review lane cannot auto-approve permission requests.** `astra`
+  refuses `--permission allow`, which auto-approves eligible requests.
+  `deny` (the default) automatically denies requests. `ask` lets a
+  monitor approve or deny requests with single-use tokens (timeout denies),
+  so it can authorize writes and is not read-only.
+- **Permission modes are not a sandbox.** `deny`, `ask`, and `allow` only
+  govern ACP `session/request_permission` requests the adapter sends.
+  Pi and the adapter run as your user; actions the adapter never asks about
+  are not gated here. Use OS or container controls for hard isolation.
+  Separate worktrees and review discipline help manage changes but do not
+  restrict filesystem access.
 - **Context cap.** Lane sessions cap context at 272k tokens (with headroom):
   a send that would cross the cap returns `context_blocked` instead of
   silently compacting or truncating. Start a fresh session instead.

@@ -14,6 +14,7 @@ from unittest.mock import Mock, patch
 
 import acp_session
 from acp_session import Session
+import pi_subagent
 
 CLI = Path(__file__).with_name('acp_session.py')
 FAKE = '''
@@ -195,24 +196,29 @@ class SessionTests(unittest.TestCase):
 
     def test_default_session_dirs_inherit_setgid(self):
         self.env.pop('ACP_SESSION_DIR')
-        self.env['HOME'] = str(self.root)
-        parent = self.root / '.local' / 'state' / 'pi-acp'
-        parent.mkdir(parents=True)
-        parent.chmod(0o2700)
-        if stat.S_IMODE(parent.stat().st_mode) != 0o2700:
-            self.skipTest('temporary filesystem does not retain setgid on the parent directory')
-        # Establish what mkdir inherits here independently of the session CLI.
-        probe = parent / 'probe'
-        probe.mkdir(mode=0o700)
-        inherited_mode = stat.S_IMODE(probe.stat().st_mode)
-        self.assertIn(inherited_mode, (0o700, 0o2700))
-        probe.rmdir()
-        self.path = parent / 'sessions' / 'task'
-        self.assertFalse(self.path.parent.exists())
-        self.assertEqual(self.start()['sessionId'], 'fake-session')
-        for path in (self.path.parent, self.path):
-            self.assertEqual(stat.S_IMODE(path.stat().st_mode), inherited_mode, path)
-        self.assertEqual(self.call('close', 'task')['lifecycle'], 'closed')
+        # The default layout needs a short HOME to fit the Unix socket path even with a long TMPDIR.
+        with tempfile.TemporaryDirectory(prefix='acph-', dir='/tmp') as home:
+            self.env['HOME'] = home
+            parent = Path(home) / '.local' / 'state' / 'pi-acp'
+            parent.mkdir(parents=True)
+            parent.chmod(0o2700)
+            if stat.S_IMODE(parent.stat().st_mode) != 0o2700:
+                self.skipTest('temporary filesystem does not retain setgid on the parent directory')
+            # Establish what mkdir inherits here independently of the session CLI.
+            probe = parent / 'probe'
+            probe.mkdir(mode=0o700)
+            inherited_mode = stat.S_IMODE(probe.stat().st_mode)
+            self.assertIn(inherited_mode, (0o700, 0o2700))
+            probe.rmdir()
+            self.path = parent / 'sessions' / 'task'
+            self.assertFalse(self.path.parent.exists())
+            try:
+                self.assertEqual(self.start()['sessionId'], 'fake-session')
+                for path in (self.path.parent, self.path):
+                    self.assertEqual(stat.S_IMODE(path.stat().st_mode), inherited_mode, path)
+                self.assertEqual(self.call('close', 'task')['lifecycle'], 'closed')
+            finally:
+                self.cleanup_session()
 
     def test_existing_setgid_session_dirs(self):
         # Use an override and set both modes explicitly, even on systems without inheritance.
@@ -285,11 +291,35 @@ class SessionTests(unittest.TestCase):
         return self.call('start', 'pi', '--name', 'task', '--cwd', str(self.root),
                          '--role', 'sol', '--model', 'gpt-6.2-sol', '--thought-level', 'high')
 
-    def test_lane_and_context_cap(self):
+    def test_session_start_rejects_astra_allow(self):
         bad = self.call('start', 'pi', '--name', 'task', '--cwd', str(self.root),
                         '--role', 'astra', '--model', 'gpt-6.3-astra', '--thought-level', 'high',
                         '--permission', 'allow', check=False)
-        self.assertIn('cannot use permission allow', bad.stderr)
+        self.assertEqual(bad.returncode, 1, bad.stdout)
+        error = json.loads(bad.stderr)
+        self.assertEqual(error['error_class'], 'lane_blocked')
+        self.assertIn('cannot use permission allow', error['error'])
+        self.assertFalse(self.path.exists())
+
+    def test_astra_ask_verifies_but_reported_allow_blocks_send(self):
+        proc = subprocess.run([sys.executable, str(CLI.with_name('pi_subagent.py')), 'spawn', 'astra',
+                               '--name', 'task', '--cwd', str(self.root), '--permission', 'ask', '--timeout', '10'],
+                              env=self.env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        spawned = json.loads(proc.stdout)
+        self.assertEqual((spawned['role'], spawned['permission']), ('astra', 'ask'))
+        self.assertIs(spawned['lane_verified'], True)
+
+        state = self.call('status', 'task')
+        pi_subagent.verify_lane(state, 'astra', spawned['lane_instance'])
+        # A stale or inconsistent status report must not bypass the wrapper's permission check.
+        with patch.object(pi_subagent, 'call', return_value=dict(state, permission='allow')) as call:
+            with self.assertRaises(pi_subagent.CallError) as raised:
+                pi_subagent.send('task', 'not sent', None, False, 10, 'astra', spawned['lane_instance'])
+        self.assertEqual(raised.exception.details['error_class'], 'lane_blocked')
+        call.assert_called_once_with('status', 'task')
+
+    def test_lane_and_context_cap(self):
         state = self.start_sol()
         self.assertIs(state['lane']['verified'], True)
         self.assertEqual(self.call('send', 'task', '--lane-instance', 'wrong', '--prompt', 'x', check=False).returncode, 1)
