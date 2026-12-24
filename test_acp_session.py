@@ -319,6 +319,21 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(raised.exception.details['error_class'], 'lane_blocked')
         call.assert_called_once_with('status', 'task')
 
+        turn = self.call('send', 'task', '--lane-instance', spawned['lane_instance'],
+                         '--prompt', 'permission')['turn_id']
+        # The adapter emits plan after requesting permission; ask must leave the request pending.
+        self.until(lambda: any(e['type'] == 'plan' for e in self.rows('events.jsonl')))
+        pending = self.call('status', 'task')['pending_permissions']
+        self.assertEqual(len(pending), 1, 'Astra ask must surface the request before approval')
+        info = pending[0]
+        self.assertEqual((info['request_id'], info['turn_id']), ('perm', turn))
+        tokens = info['decision_tokens']
+        self.assertEqual(set(tokens), {'approve', 'deny'})
+        self.call('permission', 'task', '--request-id', 'perm', '--decision', 'approve', '--token', tokens['approve'])
+        result = self.call('wait', 'task', '--turn', turn)
+        self.assertTrue(result['completed_successfully'])
+        self.assertEqual(result['text'], '1:yes')
+
     def test_lane_and_context_cap(self):
         state = self.start_sol()
         self.assertIs(state['lane']['verified'], True)
