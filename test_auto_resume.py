@@ -397,6 +397,16 @@ class AutoResumeTest(unittest.TestCase):
         self.assertEqual(details['result']['text'], '[redacted]')
         self.assertNotIn('fixture-', json.dumps(details))
         self.assertEqual(details['resumed_turn_ids'], ['T2', 'T3', 'T4'])
+    def test_diagnostics_check_spans_with_both_ends_trimmed(self):
+        # The prior text glues onto the bare name key; the follow-up text
+        # invalidates the end of the record. Only the middle span matches.
+        texts = ['prior output', 'name: "Authoriz', 'ation"', '\nFollow-up failed']
+        segments = [dict(turn_id=f'T{i}', stopReason='max_tokens' if i < 4 else 'error', text=text)
+                    for i, text in enumerate(texts, 1)]
+        details = wrapper.resume_diagnostics(segments, include_result=True)
+        self.assertEqual([row['text'] for row in details['segments']], ['[redacted]'] * 4)
+        self.assertEqual(details['result']['text'], '[redacted]')
+        self.assertEqual([row['text'] for row in segments], texts)
 
     def test_diagnostics_keep_unaffected_segment_text(self):
         for text, expected in (('token=fixture-inside', 'token=[redacted]'), ('partial output', 'partial output')):

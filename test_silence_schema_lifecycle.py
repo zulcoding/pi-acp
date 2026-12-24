@@ -569,9 +569,17 @@ class SchemaIntegrationTests(unittest.TestCase):
         self.assertEqual(self.call('wait', 'task', '--turn', active), out['segments'][0])
 
     def test_wrapper_continuation_429_exits_one_with_redacted_trace_and_closes(self):
-        message = 'HTTP 429: provider busy'
         api_secret, split_secret = 'fixture-api-secret', 'fixture-split'
         texts = ['prefix', f'api_key={api_secret}\nAuthorization: Bearer ', split_secret]
+        self.assert_continuation_429_masks_trace(texts, api_secret, split_secret)
+
+    def test_wrapper_continuation_429_masks_header_split_before_final_turn(self):
+        marker = 'fixture-boundary-value'
+        texts = [f'{{"value":"{marker}","name":"Authoriz', 'ation"', '\nFollow-up failed']
+        self.assert_continuation_429_masks_trace(texts, marker)
+
+    def assert_continuation_429_masks_trace(self, texts, *secrets):
+        message = 'HTTP 429: provider busy'
         source = harness.FAKE.replace("        ignore_cancel = prompt == 'ignore-cancel'", f"""
         if prompt in ('original', {wrapper.CONTINUE_PROMPT!r}):
             update('agent_message_chunk', content=dict(type='text', text={texts!r}[count - 1]))
@@ -598,7 +606,7 @@ class SchemaIntegrationTests(unittest.TestCase):
         self.assertEqual(out['stop_reasons'], ['max_tokens', 'max_tokens', 'error'])
         self.assertEqual(out['resumed_turn_ids'], [row['turn_id'] for row in out['segments'][1:]])
         self.assertEqual(out['turn_id'], out['segments'][-1]['turn_id'])
-        for secret in (api_secret, split_secret):
+        for secret in secrets:
             self.assertNotIn(secret, proc.stderr)
         self.assertEqual([row['text'] for row in out['segments']], ['[redacted]'] * 3)
         self.assertEqual(out['result'], dict(out['segments'][-1], text='[redacted]'))
