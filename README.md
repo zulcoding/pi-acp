@@ -88,13 +88,22 @@ python3 pi_subagent.py send myproj-sol-1 --prompt "<delta only>" --wait --max-re
 ```
 
 `--max-resumes N` accepts 0–3 additional turns. It works with `run` (which
-always waits) or `send --wait`, and defaults to 0. Use only with one writer
-per session. After a clean `max_tokens` stop, the wrapper sends a short
+always waits) or `send --wait`, and defaults to 0. A positive limit requires
+a running daemon that advertises `daemon_capabilities.cancel_intent_tracking_runtime: true`
+explicitly in live status. The legacy `cancel_intent_tracking` flag is not
+accepted because an older daemon can echo it from a checkpoint.
+To upgrade an older daemon, close it, then use `acp_session.py resume <name>`
+with the updated code if the adapter supports `loadSession`. Otherwise,
+use `pi_subagent.py spawn` with a fresh name (`close` keeps the saved state).
+The default and `0` still work with older daemons. Use only with one writer per session.
+After a clean `max_tokens` stop, the wrapper sends a short
 continuation prompt to the same verified daemon, telling the model to check
 state and not repeat completed actions. The daemon still enforces its context
 cap. No other stop is retried: timeouts and failures can leave side effects
 uncertain; cancellation, refusal, lane/context blocks and `max_turn_requests`
-are not output truncation. The prompt is not a guarantee against repeats.
+are not output truncation. A recorded cancel request (`cancel_requested: true`
+on the turn's result) prevents auto-resume even if the adapter reports
+`max_tokens`. The prompt is not a guarantee against repeats.
 
 This is a new ACP turn, not Anthropic Resumable Messages or a provider
 resumption token. Each turn has its own timeout. Prior output re-enters the
@@ -115,7 +124,12 @@ refusal, cancellation, or `max_turn_requests`, exit 0 with `ok: true` and
 A failed continuation (an error message, a non-`none` error class, or a
 `context_blocked` or `lane_blocked` stop) exits 1 with JSON diagnostics and
 the trace on stderr. Its `result` is the failed row with the accumulated
-text. A continuation send/wait failure also exits 1; if the turn was
+text. Error diagnostics redact recognized credentials in copied segment and
+result rows. If redaction depends on segment boundaries (for example, a
+credential spans two segments), all diagnostic segment text and the
+accumulated result text are replaced with `[redacted]` (fail-closed:
+the joined scrub may catch a different secret and miss the split one). Normal result output preserves the original text. A
+continuation send/wait failure also exits 1; if the turn was
 accepted but its wait failed, the trace includes its ID and a `null` stop
 reason, but no row for it. First-turn result retrieval is unchanged: a
 failed first-turn row still returns normally, with or without opt-in.

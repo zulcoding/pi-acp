@@ -314,6 +314,7 @@ def status(path):
                 if lifecycle(state) in _LIVE_LIFECYCLES:
                     state.update(status='error', stale=True, last_error='session daemon is not running',
                                  error_class='adapter_error')
+    state.pop('daemon_capabilities', None)  # Legacy checkpoints aren't runtime evidence.
     return status_view(state, activity_live=lifecycle(state) == 'closed' or
                        state.get('adapter_cleanup_confirmed') is True)
 
@@ -359,6 +360,7 @@ class Session:
         self.cv = threading.Condition()
         self.queue = deque()
         self.current = self.turn_clock = None
+        self.cancel_requested_turn = None
         self.cancelled = threading.Event()
         self.closing = False
         self.worker = threading.Thread(target=self.work, daemon=True)
@@ -434,13 +436,19 @@ class Session:
             self.transcript_broken = True
             raise
 
-    def snapshot(self):
+    def snapshot(self, *, live=False):
         phase = lifecycle(self.state)
         if self.closing and phase in _LIVE_LIFECYCLES:
             phase = 'closing'
         activity = getattr(self.client, 'last_activity', None)
-        return dict(self.state, lifecycle=phase, _turn_clock=self.turn_clock,
-                    _activity_clock=activity if isinstance(activity, tuple) else None)
+        out = dict(self.state, lifecycle=phase, _turn_clock=self.turn_clock,
+                   _activity_clock=activity if isinstance(activity, tuple) else None)
+        # Advertise code running in this daemon, never in a resumable checkpoint.
+        if live:
+            out['daemon_capabilities'] = dict(cancel_intent_tracking_runtime=True)
+        else:
+            out.pop('daemon_capabilities', None)
+        return out
 
     def save(self):
         self.state.update(queue_length=len(self.queue), current_turn_id=self.current, updated_ts=time.time())
@@ -448,9 +456,14 @@ class Session:
 
     def finish(self, turn_id, stop, text='', error=None, usage=None, error_class=None):
         error_class = error_class or classify_error(error, stop)
-        self.record(versioned(dict(role='assistant', turn_id=turn_id, stopReason=stop, text=text, error=error,
-                                   usage=usage, generation=self.state.get('generation'), error_class=error_class,
-                                   **turn_outcome(stop))))
+        row = dict(role='assistant', turn_id=turn_id, stopReason=stop, text=text, error=error,
+                   usage=usage, generation=self.state.get('generation'), error_class=error_class,
+                   **turn_outcome(stop))
+        if turn_id == self.cancel_requested_turn:
+            row['cancel_requested'] = True
+        self.record(versioned(row))
+        if row.get('cancel_requested'):
+            self.cancel_requested_turn = None
         self.state['last_turn_usage'] = usage
         if usage:
             if usage.get('fresh_this_turn'):
@@ -595,10 +608,14 @@ class Session:
                          generation=self.state.get('generation'), **extra))
 
     def request_cancel(self):
-        if self.current is None:
+        turn_id = self.current
+        if turn_id is None:
             return dict(cancel_sent=False)
+        # The adapter can still return max_tokens despite cancellation. Record
+        # intent before notifying it, independently of whether the send succeeds.
+        self.cancel_requested_turn = turn_id
         try:
-            return dict(cancel_sent=self.client.cancel_current(scope=self.turn_scope(self.current),
+            return dict(cancel_sent=self.client.cancel_current(scope=self.turn_scope(turn_id),
                                                                cancelled=self.cancelled))
         except (OSError, ValueError, RuntimeError) as exc:
             error = diagnostic(exc, 'could not send cancellation')
@@ -612,7 +629,7 @@ class Session:
         actor = req.get('actor') or 'local-cli'
         with self.cv:
             if action in ('ping', 'status'):
-                out = self.snapshot()
+                out = self.snapshot(live=True)
                 out['pending_permissions'] = (self.client.pending_permission_list()
                     if hasattr(self.client, 'pending_permission_list') else [])
                 out['controllable'] = True
@@ -806,6 +823,7 @@ def daemon(name, resume, ready_fd):
                 state = opts['state']
                 state.update(created_ts=time.time(), turns_completed=0, sessionId=None, capabilities={},
                              generation=uuid.uuid4().hex, history_status='new')
+            state.pop('daemon_capabilities', None)
             phase = 'could not open session files'
             transcript_existed = (path / 'transcript.jsonl').exists()
             with private_file(path / 'events.jsonl', 'a') as events, private_file(path / 'transcript.jsonl', 'a+') as transcript:
@@ -865,7 +883,7 @@ def daemon(name, resume, ready_fd):
                     session = Session(path, client, state, transcript)
                     session.save()
                     session.worker.start()
-                    dump_line(ready, status_view({**session.snapshot(), 'lane': session.lane_status()}, 'ready'))
+                    dump_line(ready, status_view({**session.snapshot(live=True), 'lane': session.lane_status()}, 'ready'))
                     ready.close()
                     ready_sent = True
                     phase = 'session daemon failed'

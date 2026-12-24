@@ -14,6 +14,7 @@ class AutoResumeTest(unittest.TestCase):
         self.state = dict(name='task', status='idle', agent='pi', role='sol', permission='deny',
                           daemon_instance='daemon', model_effective=preset['model'], model_verified=True,
                           model_audit=dict(model_verified=True, thought_level_verified=True),
+                          daemon_capabilities=dict(cancel_intent_tracking_runtime=True),
                           lane=dict(role='sol', instance='daemon', verified=True,
                                     model=preset['model'], thought=preset['thought']))
         self.responses = []
@@ -64,7 +65,8 @@ class AutoResumeTest(unittest.TestCase):
                          'Do not repeat completed tool actions or side effects',
                          'Verify the current state before any mutating action', 'If the task is already complete'):
             self.assertIn(fragment, continuation[5])
-        self.assertEqual([step.args[0] for step in self.cli_call.call_args_list], ['status', 'send', 'wait'] * 2)
+        self.assertEqual([step.args[0] for step in self.cli_call.call_args_list],
+                         ['status', *(['status', 'send', 'wait'] * 2)])
         self.assertEqual(out['resume_count'], 1)
         self.assertEqual(out['stop_reasons'], ['max_tokens', 'end_turn'])
         self.assertEqual(out['resumed_turn_ids'], ['T2'])
@@ -85,7 +87,7 @@ class AutoResumeTest(unittest.TestCase):
         out = self.cli('run', 'sol', '--name', 'task', '--cwd', '.', '--prompt', 'original',
                        '--timeout', '10', '--close', '--max-resumes', '2')
         self.assertEqual([step.args[0] for step in self.cli_call.call_args_list],
-                         ['start', *(['status', 'send', 'wait'] * 3), 'close'])
+                         ['start', 'status', *(['status', 'send', 'wait'] * 3), 'close'])
         self.assertEqual(out['resume_count'], 2)
         self.assertEqual(out['stop_reasons'], self.responses)
         self.assertEqual(out['resumed_turn_ids'], ['T2', 'T3'])
@@ -106,6 +108,18 @@ class AutoResumeTest(unittest.TestCase):
                 self.assertEqual(out['stop_reasons'], [stop])
                 self.assertEqual(out['resume_count'], 0)
                 self.assertFalse(out['resume_exhausted'])
+
+    def test_cancel_intent_takes_precedence_over_max_tokens(self):
+        row = dict(stopReason='max_tokens', error_class='none', completed_successfully=False,
+                   cancel_requested=True, text='partial')
+        self.assertFalse(wrapper.can_resume(row))
+        self.responses = [row]
+        out = self.send('--max-resumes', '3')
+        self.assertEqual(len(self.turns), 1)
+        self.assertTrue(out['ok'])
+        self.assertEqual(out['resume_count'], 0)
+        self.assertFalse(out['completed_successfully'])
+        self.assertFalse(out['resume_exhausted'])
 
     def test_failure_takes_precedence_over_max_tokens(self):
         self.responses = [dict(stopReason='max_tokens', error_class='timeout', completed_successfully=False)]
@@ -157,7 +171,32 @@ class AutoResumeTest(unittest.TestCase):
                     send_once.assert_not_called()
                     self.cli_call.assert_not_called()
 
-    def test_direct_send_allows_explicit_zero_without_wait(self):
+    def test_positive_limit_requires_runtime_cancel_intent_tracking(self):
+        for capabilities in ({}, {'daemon_capabilities': dict(cancel_intent_tracking=True)},
+                             {'daemon_capabilities': dict(cancel_intent_tracking_runtime=False)},
+                             {'daemon_capabilities': dict(cancel_intent_tracking_runtime=1)}):
+            with self.subTest(capabilities=capabilities):
+                self.cli_call.reset_mock()
+                self.state.pop('daemon_capabilities', None)
+                self.state.update(capabilities)
+                with patch.object(wrapper, 'send_once') as send_once:
+                    with self.assertRaisesRegex(wrapper.CallError, 'runtime cancel-intent tracking') as raised:
+                        self.send('--max-resumes', '2')
+                    send_once.assert_not_called()
+                self.assertEqual(raised.exception.details['error_class'], 'lane_blocked')
+                self.cli_call.assert_called_once_with('status', 'task')
+                self.assertEqual(self.turns, [])
+
+    def test_initial_prompt_does_not_reach_daemon_replaced_after_preflight(self):
+        old_daemon = dict(self.state, daemon_instance='old', lane=dict(self.state['lane'], instance='old'))
+        del old_daemon['daemon_capabilities']
+        self.cli_call.side_effect = [self.state, old_daemon]
+        with self.assertRaisesRegex(wrapper.CallError, 'lane verification failed'):
+            self.send('--max-resumes', '2')
+        self.assertEqual(self.cli_call.call_args_list, [call('status', 'task')] * 2)
+
+    def test_direct_send_allows_explicit_zero_without_wait_on_old_daemon(self):
+        del self.state['daemon_capabilities']
         out = wrapper.send('task', 'original', None, False, 10, max_resumes=0)
         self.assertEqual([step.args[0] for step in self.cli_call.call_args_list], ['status', 'send'])
         self.assertEqual(out['turn_id'], 'T1')
@@ -168,7 +207,7 @@ class AutoResumeTest(unittest.TestCase):
         self.responses = ['max_tokens'] * 4
         out = wrapper.run('sol', 'task', '.', 'deny', 'original', None, 10, True, max_resumes=3)
         self.assertEqual([step.args[0] for step in self.cli_call.call_args_list],
-                         ['start', *(['status', 'send', 'wait'] * 4), 'close'])
+                         ['start', 'status', *(['status', 'send', 'wait'] * 4), 'close'])
         self.assertEqual(out['resume_count'], 3)
         self.assertTrue(out['resume_exhausted'])
 
@@ -266,7 +305,7 @@ class AutoResumeTest(unittest.TestCase):
                      '--close', '--max-resumes', '2')
         details = err.exception.details
         self.assertEqual([step.args[0] for step in self.cli_call.call_args_list],
-                         ['start', *(['status', 'send', 'wait'] * 2), 'close'])
+                         ['start', 'status', *(['status', 'send', 'wait'] * 2), 'close'])
         self.assertEqual(details['stop_reasons'], self.responses)
         self.assertEqual(details['resumed_turn_ids'], ['T2'])
         self.assertEqual(details['result']['text'], 'part1part2')
@@ -274,6 +313,149 @@ class AutoResumeTest(unittest.TestCase):
         self.assertEqual(details['cleanup_error_class'], 'timeout')
         self.assertEqual(details['cleanup_error'], 'cleanup timed out')
         self.assertFalse(details['completed_successfully'])
+
+    def test_resume_error_redacts_copies_without_mutating_results(self):
+        first = dict(turn_id='T1', stopReason='max_tokens', text='api_key=fixture-first\n')
+        last = dict(turn_id='T2', stopReason='error', error='provider busy',
+                    error_class='rate_limit_429', text='Authorization: Bearer fixture-last')
+        session = dict(role='sol', lane_instance='daemon')
+        initial = dict(turn_id='T1', session=session, result=first, completed_successfully=False)
+        failed = dict(turn_id='T2', session=session, result=last, completed_successfully=False)
+        timeout = wrapper.CallError('wait timed out', turn_id='T2', result=last)
+        for continuation in (failed, timeout):
+            with self.subTest(continuation=type(continuation).__name__):
+                with patch.object(wrapper, 'send_once', side_effect=[initial, continuation]):
+                    with self.assertRaises(wrapper.CallError) as err:
+                        wrapper.send('task', 'original', None, True, 10, max_resumes=2)
+                details = err.exception.details
+                self.assertEqual(details['segments'][0]['text'], 'api_key=[redacted]\n')
+                self.assertTrue(details['result']['text'].endswith('Authorization: [redacted]'))
+                self.assertNotIn('fixture-', json.dumps(details))
+                self.assertEqual(details['resumed_turn_ids'], ['T2'])
+                self.assertEqual(first['text'], 'api_key=fixture-first\n')
+                self.assertEqual(last['text'], 'Authorization: Bearer fixture-last')
+
+    def test_failed_continuation_redacts_split_credentials_in_both_views(self):
+        for left, right in (
+            ('Authorization: Bearer ', 'fixture-bearer-suffix'),
+            ('token=fixture-', 'secret-suffix'),
+        ):
+            with self.subTest(left=left):
+                self.turns.clear()
+                self.responses = [dict(stopReason='max_tokens', text=left, completed_successfully=False),
+                                  dict(stopReason='error', error_class='rate_limit_429', error='provider busy',
+                                       text=right, completed_successfully=False)]
+                with self.assertRaises(wrapper.CallError) as err:
+                    self.send('--max-resumes', '2')
+                details = err.exception.details
+                self.assertEqual([row['text'] for row in details['segments']], ['[redacted]'] * 2)
+                self.assertEqual(details['result']['text'], '[redacted]')
+                self.assertNotIn(right, json.dumps(details))
+                self.assertEqual(details['resumed_turn_ids'], ['T2'])
+                self.assertEqual([row['text'] for row in self.responses], [left, right])
+
+    def test_mixed_boundary_and_ordinary_secret_mask_both_views(self):
+        # R2 counterexample: boundary-split api_key in segment 1 plus an
+        # ordinary password line in segment 2. The joined scrub catches
+        # only the password; neither view may expose the first credential.
+        segments = [dict(turn_id='T1', stopReason='max_tokens', text='api_'),
+                    dict(turn_id='T2', stopReason='error', error_class='rate_limit_429',
+                         text='key=fixture-boundary-value\npassword=fixture-ordinary-value\n')]
+        details = wrapper.resume_diagnostics(segments, include_result=True)
+        self.assertEqual([row['text'] for row in details['segments']], ['[redacted]'] * 2)
+        self.assertEqual(details['result']['text'], '[redacted]')
+        self.assertNotIn('fixture-', json.dumps(details))
+        self.assertEqual(details['resumed_turn_ids'], ['T2'])
+        self.assertEqual(segments[1]['text'],
+                         'key=fixture-boundary-value\npassword=fixture-ordinary-value\n')
+
+    def test_three_turn_split_credential_masked_despite_prior_text(self):
+        # Earlier text glues onto the split label in the full join, so the
+        # full joined and per-segment scrubs both miss it; the suffix join
+        # from the split boundary recognizes it.
+        segments = [dict(turn_id='T1', stopReason='max_tokens', text='prior output'),
+                    dict(turn_id='T2', stopReason='max_tokens', text='api_'),
+                    dict(turn_id='T3', stopReason='error', error_class='rate_limit_429',
+                         text='key=fixture-three-turn-value\n')]
+        details = wrapper.resume_diagnostics(segments, include_result=True)
+        self.assertEqual([row['text'] for row in details['segments']], ['[redacted]'] * 3)
+        self.assertEqual(details['result']['text'], '[redacted]')
+        self.assertNotIn('fixture-', json.dumps(details))
+        self.assertEqual(details['resumed_turn_ids'], ['T2', 'T3'])
+
+    def test_span_credential_ending_before_final_segment_masked(self):
+        # Sol P2: credential record spans segments 1-3, final segment is
+        # an ordinary error tail; suffix-only checks can miss the span.
+        segments = [dict(turn_id='T1', stopReason='max_tokens', text='{"Author'),
+                    dict(turn_id='T2', stopReason='max_tokens',
+                         text='ization":"Bearer fixture-span-'),
+                    dict(turn_id='T3', stopReason='max_tokens', text='value"}'),
+                    dict(turn_id='T4', stopReason='error', error_class='rate_limit_429',
+                         text='HTTP 429: provider busy')]
+        details = wrapper.resume_diagnostics(segments, include_result=True)
+        self.assertEqual([row['text'] for row in details['segments']], ['[redacted]'] * 4)
+        self.assertEqual(details['result']['text'], '[redacted]')
+        self.assertNotIn('fixture-', json.dumps(details))
+        self.assertEqual(details['resumed_turn_ids'], ['T2', 'T3', 'T4'])
+    def test_diagnostics_check_spans_with_both_ends_trimmed(self):
+        # The prior text glues onto the bare name key; the follow-up text
+        # invalidates the end of the record. Only the middle span matches.
+        texts = ['prior output', 'name: "Authoriz', 'ation"', '\nFollow-up failed']
+        segments = [dict(turn_id=f'T{i}', stopReason='max_tokens' if i < 4 else 'error', text=text)
+                    for i, text in enumerate(texts, 1)]
+        details = wrapper.resume_diagnostics(segments, include_result=True)
+        self.assertEqual([row['text'] for row in details['segments']], ['[redacted]'] * 4)
+        self.assertEqual(details['result']['text'], '[redacted]')
+        self.assertEqual([row['text'] for row in segments], texts)
+
+    def test_diagnostics_keep_unaffected_segment_text(self):
+        for text, expected in (('token=fixture-inside', 'token=[redacted]'), ('partial output', 'partial output')):
+            with self.subTest(text=text):
+                segments = [dict(turn_id='T1', stopReason='max_tokens', text='prior output\n'),
+                            dict(turn_id='T2', stopReason='error', text=text)]
+                details = wrapper.resume_diagnostics(segments, include_result=True)
+                self.assertEqual([row['text'] for row in details['segments']], ['prior output\n', expected])
+                self.assertEqual(details['result']['text'], 'prior output\n' + expected)
+                self.assertEqual(segments[1]['text'], text)
+
+    def test_wait_error_redacts_split_credentials_without_a_result_row(self):
+        first = dict(turn_id='T1', stopReason='max_tokens', text='token=fixture-')
+        second = dict(turn_id='T2', stopReason='max_tokens', text='secret-suffix')
+        timeout = wrapper.CallError('wait timed out', turn_id='T3')
+        session = dict(role='sol', lane_instance='daemon')
+        replies = [dict(turn_id=row['turn_id'], session=session, result=row) for row in (first, second)]
+        with patch.object(wrapper, 'send_once', side_effect=[*replies, timeout]):
+            with self.assertRaises(wrapper.CallError) as err:
+                self.send('--max-resumes', '2')
+        details = err.exception.details
+        self.assertEqual([row['text'] for row in details['segments']], ['[redacted]'] * 2)
+        self.assertNotIn('secret-suffix', json.dumps(details))
+        self.assertNotIn('result', details)
+        self.assertEqual(details['resumed_turn_ids'], ['T2', 'T3'])
+        self.assertEqual(details['stop_reasons'], ['max_tokens', 'max_tokens', None])
+        self.assertEqual([first['text'], second['text']], ['token=fixture-', 'secret-suffix'])
+
+    def test_success_preserves_text_but_cleanup_failure_redacts_it(self):
+        text = 'api_key=fixture-success\n'
+        self.responses = ['max_tokens', dict(stopReason='end_turn', text=text, completed_successfully=True)]
+        args = ('sol', 'task', '.', 'deny', 'original', None, 10, True)
+        out = wrapper.run(*args, max_resumes=2)
+        self.assertTrue(out['completed_successfully'])
+        self.assertEqual(out['segments'][1]['text'], text)
+        self.assertEqual(out['result']['text'], 'part1' + text)
+
+        self.turns.clear()
+        cleanup = wrapper.CallError('cleanup timed out', error_class='timeout')
+        with patch.object(wrapper, 'close_spawned', side_effect=cleanup):
+            with self.assertRaises(wrapper.CallError) as err:
+                wrapper.run(*args, max_resumes=2)
+        details = err.exception.details
+        self.assertEqual([row['text'] for row in details['segments']], ['[redacted]'] * 2)
+        self.assertEqual(details['result']['text'], '[redacted]')
+        self.assertNotIn('fixture-success', json.dumps(details))
+        self.assertEqual(details['resumed_turn_ids'], ['T2'])
+        self.assertTrue(details['completed_successfully'])
+        self.assertEqual(details['cleanup_error'], 'cleanup timed out')
 
     def test_wait_timeout_never_retries(self):
         for prefix in ([], ['max_tokens']):

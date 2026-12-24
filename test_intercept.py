@@ -145,6 +145,12 @@ class CapabilityModes(unittest.TestCase):
         self.assertEqual(out['status'], 'interrupt_restart_queued')
         self.assertEqual(s.queue[0][1], 'new direction')
         self.assertTrue(s.client.cancelled)
+        s.finish('cur', 'max_tokens')
+        s.finish(out['turn_id'], 'end_turn')
+        interrupted, replacement = [r for r in map(json.loads, tr.getvalue().splitlines())
+                                    if r['role'] == 'assistant']
+        self.assertIs(interrupted['cancel_requested'], True)
+        self.assertNotIn('cancel_requested', replacement)
 
 
 if __name__ == '__main__':

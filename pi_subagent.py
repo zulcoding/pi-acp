@@ -15,7 +15,7 @@ from pathlib import Path
 
 ACP = Path(__file__).resolve().parent / "acp_session.py"
 sys.path.insert(0, str(ACP.parent))
-from acp import redact_diagnostic
+from acp import redact_diagnostic, redact_secrets
 
 ROLES = {
     "sol": dict(model=os.environ.get("PI_ACP_SOL_MODEL", "gpt-6.2-sol"),
@@ -218,9 +218,43 @@ def resume_summary(segments, unobserved_turn_id=None):
                 resumed_turn_ids=resumed_turn_ids, segments=segments)
 
 
+def resume_result(segments):
+    return dict(segments[-1], text="".join(row.get("text", "") for row in segments))
+
+
+def resume_diagnostics(segments, unobserved_turn_id=None, *, include_result=False, result=None):
+    diagnostics = resume_summary(segments, unobserved_turn_id)
+    diagnostics["segments"] = redact_secrets(segments)
+    joined = redact_diagnostic(resume_result(segments)["text"])
+    per_segment = resume_result(diagnostics["segments"])["text"]
+    # Earlier turn text can glue onto a split label in the full join
+    # ("prior output" + "api_" + "key=...") so both full views miss it,
+    # and a later segment can break a record that ended mid-stream.
+    # Check every contiguous span join: a credential split at any
+    # boundary is recognizable in the span that contains exactly it.
+    boundary_dependent = joined != per_segment or any(
+        redact_diagnostic(resume_result(segments[i:j])["text"])
+        != resume_result(diagnostics["segments"][i:j])["text"]
+        for i in range(len(segments))
+        for j in range(i + 2, len(segments) + 1))
+    if boundary_dependent:
+        # The two views can miss different credentials. Expose neither.
+        # The joined scrub may catch a different (ordinary) secret while
+        # missing the boundary-split one, so neither view is proven safe.
+        # Fail closed on both; metadata stays.
+        joined = "[redacted]"
+        for row in diagnostics["segments"]:
+            row["text"] = "[redacted]"
+    if include_result:
+        diagnostics["result"] = dict(diagnostics["segments"][-1], text=joined)
+    elif result is not None:
+        diagnostics["result"] = redact_secrets(result)
+    return diagnostics
+
+
 def can_resume(result):
     return (result.get("stopReason") == "max_tokens" and result.get("error_class") in (None, "none")
-            and not result.get("error"))
+            and not result.get("error") and result.get("cancel_requested") is not True)
 
 
 def validate_resume_options(max_resumes, *, wait=True):
@@ -234,6 +268,19 @@ def validate_resume_options(max_resumes, *, wait=True):
 
 def send(name, prompt, file, wait, timeout, role=None, instance=None, max_resumes=0):
     validate_resume_options(max_resumes, wait=wait)
+    if max_resumes:
+        state = call("status", name)
+        info = verify_lane(state, role, instance)
+        capabilities = state.get("daemon_capabilities")
+        # Older daemons can echo cancel_intent_tracking from a checkpoint.
+        if not isinstance(capabilities, dict) or capabilities.get("cancel_intent_tracking_runtime") is not True:
+            raise CallError("session daemon does not advertise runtime cancel-intent tracking; "
+                            "before using --max-resumes, "
+                            "close it, then use acp_session.py resume <name> if the adapter supports loadSession; "
+                            "otherwise spawn with a fresh name", error_class="lane_blocked", session=info)
+        # Re-check the same daemon in send_once; it may have been replaced
+        # since this read-only capability check.
+        role, instance = info["role"], info["lane_instance"]
     out = send_once(name, prompt, file, wait, timeout, role, instance)
     if not max_resumes:
         return out
@@ -247,13 +294,13 @@ def send(name, prompt, file, wait, timeout, role=None, instance=None, max_resume
         try:
             out = send_once(name, CONTINUE_PROMPT, None, True, timeout, role, instance)
         except CallError as exc:
-            exc.details.update(resume_summary(segments, exc.details.get("turn_id")),
+            exc.details.update(resume_diagnostics(segments, exc.details.get("turn_id"),
+                                                  result=exc.details.get("result")),
                                resume_exhausted=False, completed_successfully=False)
             raise
         segments.append(out["result"])
 
-    result = dict(out["result"], text="".join(row.get("text", "") for row in segments))
-    trace = resume_summary(segments)
+    result = resume_result(segments)
     # A terminal row can be retrieved even when the turn failed. Keep legacy
     # retrieval semantics for the initial turn, but surface continuation failures.
     stop, error, error_class = result.get("stopReason"), result.get("error"), result.get("error_class")
@@ -262,9 +309,9 @@ def send(name, prompt, file, wait, timeout, role=None, instance=None, max_resume
         if error_class in (None, "none"):
             error_class = stop if blocked else "adapter_error"
         raise CallError(str(error or stop or "continuation failed"), error_class=error_class,
-                        name=name, turn_id=out["turn_id"], result=result, **trace,
+                        name=name, turn_id=out["turn_id"], **resume_diagnostics(segments, include_result=True),
                         resume_exhausted=False, completed_successfully=False)
-    return dict(out, **trace, result=result, resume_exhausted=can_resume(result))
+    return dict(out, **resume_summary(segments), result=result, resume_exhausted=can_resume(result))
 
 
 def cleanup_diagnostics(cleanup):
@@ -288,16 +335,17 @@ def run(role, name, cwd, permission, prompt, file, timeout, close, max_resumes=0
                 diagnostics = cleanup_diagnostics(cleanup)
                 if primary is None:
                     result = out["result"]
-                    trace = {}
                     if max_resumes:
-                        trace = resume_summary(out["segments"])
+                        trace = resume_diagnostics(out["segments"], include_result=True)
                         trace.update(resume_exhausted=out["resume_exhausted"],
                                      completed_successfully=out["completed_successfully"])
+                    else:
+                        trace = {"result": redact_secrets(result)}
                     if result.get("error_class") not in (None, "none"):
                         raise CallError(result.get("error") or result.get("stopReason") or "turn failed",
-                                        error_class=result["error_class"], name=name, result=result,
+                                        error_class=result["error_class"], name=name,
                                         turn_id=out["turn_id"], **trace, **diagnostics) from None
-                    cleanup.details.update(name=name, result=result, **trace, **diagnostics)
+                    cleanup.details.update(name=name, **trace, **diagnostics)
                     raise
                 if isinstance(primary, CallError):
                     primary.details.update(diagnostics)

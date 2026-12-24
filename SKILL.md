@@ -53,11 +53,17 @@ Rules:
 - Lane context caps at 272k tokens; on `context_blocked`, start a fresh
   session with a compacted brief instead of forcing the send.
 - `run` and `send --wait` accept `--max-resumes N` (0–3, default 0).
+  A positive limit requires `daemon_capabilities.cancel_intent_tracking_runtime: true`
+  in live daemon status. The legacy `cancel_intent_tracking` flag is not accepted.
+  Close an older daemon first, then use `acp_session.py resume <name>` with
+  the updated code if the adapter supports `loadSession`; otherwise use
+  `pi_subagent.py spawn` with a fresh name (`close` keeps the saved state).
   Only a clean `max_tokens` stop triggers a new delta prompt in the same
   session. It tells the model to verify state and not repeat completed
   actions. Lane and context checks still apply. Timeout can leave side
   effects uncertain; cancellation, refusal, failures, context/lane blocks
-  and `max_turn_requests` never trigger a continuation.
+  and `max_turn_requests` never trigger a continuation. A recorded
+  cancel request blocks auto-resume even if the adapter reports `max_tokens`.
 - Each continuation is a separate turn with its own timeout, not a
   provider resumption token. Prior output re-enters context as billable
   input (subject to provider caching/pricing), so the feature defaults off.
@@ -69,8 +75,12 @@ Rules:
   `completed_successfully: false`, including `resume_exhausted` at the cap.
 - Failed or blocked continuations exit 1 with JSON diagnostics and the
   trace on stderr. If the failed row was retrieved, `result` includes the
-  accumulated text. First-turn retrieval behavior is unchanged even if
-  the row reports an error; a zero or omitted limit adds no resume trace.
+  accumulated text. Error diagnostics redact recognized credentials in
+  copied rows and may replace all diagnostic segment and accumulated
+  result text with `[redacted]` when a secret crosses segment boundaries
+  (fail-closed on both views). Normal output preserves the
+  original text. First-turn retrieval behavior is unchanged even if the
+  row reports an error; a zero or omitted limit adds no resume trace.
 - One writer per session; one subagent per task, disjoint cwd/worktree per parallel lane.
 - A sent brief is not a result: verify the returned turn against the
   actual diff/tests/CI before reporting done.

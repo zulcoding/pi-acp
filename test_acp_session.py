@@ -67,6 +67,9 @@ for line in sys.stdin:
         assert p['sessionId'] == sid and p['mcpServers'] == []
         count = int((Path(p['cwd']) / 'count').read_text())
         result = dict(models=dict(currentModelId='base'))
+        if os.environ.get('TEST_PI'):
+            result['configOptions'] = config()
+            update('usage_update', used=1000, size=272000)
     elif method == 'session/set_model':
         if p['modelId'] == 'bad':
             send(id=rid, error=dict(code=-32602, message='bad model'))
@@ -93,7 +96,7 @@ for line in sys.stdin:
                 update('usage_update', used=272000 if prompt == 'fill-context' else 1000, size=272000)
             if prompt == 'drift':
                 update('config_option_update', configOptions=config(thought='low'))
-            finish(choice=prompt)
+            finish('max_tokens' if prompt == 'max-tokens' else 'end_turn', choice=prompt)
         continue
     elif method == '_session/steering':
         if p['prompt'][0]['text'] == 'hold-steer':
@@ -291,6 +294,68 @@ class SessionTests(unittest.TestCase):
         return self.call('start', 'pi', '--name', 'task', '--cwd', str(self.root),
                          '--role', 'sol', '--model', 'gpt-6.2-sol', '--thought-level', 'high')
 
+    def test_cancel_intent_capability_is_live_only_across_resume(self):
+        capability = {'cancel_intent_tracking_runtime': True}
+        running = self.start_sol()
+        self.assertEqual(running['daemon_capabilities'], capability)
+        self.assertEqual(self.call('status', 'task')['daemon_capabilities'], capability)
+        self.assertNotIn('daemon_capabilities', self.rows('state.json')[0])
+        self.assertEqual(self.send('before', True)['text'], '1:before')
+        self.assertNotIn('daemon_capabilities', self.rows('state.json')[0])
+        closed = self.call('close', 'task')
+        self.assertEqual(closed['lifecycle'], 'closed')
+        self.assertNotIn('daemon_capabilities', closed)
+        saved = self.rows('state.json')[0]
+        self.assertNotIn('daemon_capabilities', saved)
+
+        # Simulate an intermediate build's checkpoint, then a rollback daemon
+        # echoing that saved flag in live status without tracking cancel intent.
+        acp_session.atomic_state(self.path, dict(saved, daemon_capabilities={'cancel_intent_tracking': True}))
+        legacy = dict(self.rows('state.json')[0], status='idle', daemon_instance='legacy',
+                      lane=dict(running['lane'], instance='legacy'))
+        with patch.object(pi_subagent, 'call', return_value=legacy) as call:
+            with self.assertRaisesRegex(pi_subagent.CallError, 'runtime cancel-intent tracking') as raised:
+                pi_subagent.send('task', 'not sent', None, True, 10, max_resumes=1)
+            call.assert_called_once_with('status', 'task')
+        self.assertEqual(raised.exception.details['error_class'], 'lane_blocked')
+        self.assertEqual((self.root / 'count').read_text(), '1')
+        self.assertIn('acp_session.py resume <name>', str(raised.exception))
+        self.assertIn('spawn with a fresh name', str(raised.exception))
+
+        same_name = self.start(check=False)
+        self.assertEqual(same_name.returncode, 1)
+        self.assertIn('use resume or a different name', same_name.stderr)
+        resumed = self.call('resume', 'task')
+        self.assertNotEqual(resumed['daemon_instance'], running['daemon_instance'])
+        self.assertEqual(resumed['sessionId'], running['sessionId'])
+        self.assertEqual(resumed['daemon_capabilities'], capability)
+        self.assertEqual(self.call('status', 'task')['daemon_capabilities'], capability)
+        self.assertNotIn('daemon_capabilities', self.rows('state.json')[0])
+        proc = subprocess.run([sys.executable, str(CLI.with_name('pi_subagent.py')), 'send', 'task',
+                               '--prompt', 'max-tokens', '--wait', '--timeout', '10', '--max-resumes', '1'],
+                              env=self.env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = json.loads(proc.stdout)
+        self.assertEqual(out['stop_reasons'], ['max_tokens', 'end_turn'])
+        self.assertEqual(out['resume_count'], 1)
+        self.assertTrue(out['completed_successfully'])
+        self.assertEqual((self.root / 'count').read_text(), '3')
+        self.assertNotIn('daemon_capabilities', self.rows('state.json')[0])
+
+    def test_inconsistent_resume_drops_capability_from_older_checkpoint(self):
+        self.start()
+        self.call('close', 'task')
+        state = self.rows('state.json')[0]
+        acp_session.atomic_state(self.path, dict(state, daemon_capabilities={'cancel_intent_tracking': True}))
+        self.assertNotIn('daemon_capabilities', self.call('status', 'task'))
+        with (self.path / 'transcript.jsonl').open('a') as transcript:
+            transcript.write('invalid record\n{}\n')
+        proc = self.call('resume', 'task', check=False)
+        self.assertEqual(proc.returncode, 1)
+        saved = self.rows('state.json')[0]
+        self.assertEqual(saved['history_status'], 'inconsistent')
+        self.assertNotIn('daemon_capabilities', saved)
+
     def test_session_start_rejects_astra_allow(self):
         bad = self.call('start', 'pi', '--name', 'task', '--cwd', str(self.root),
                         '--role', 'astra', '--model', 'gpt-6.3-astra', '--thought-level', 'high',
@@ -388,9 +453,14 @@ class SessionTests(unittest.TestCase):
         self.assertTrue(reply['cancel_sent'])
         self.assertEqual(reply['skipped'], 1)
         self.until(lambda: self.call('status', 'task')['status'] == 'idle')
-        results = {r['turn_id']: r['stopReason'] for r in self.rows('transcript.jsonl') if r['role'] == 'assistant'}
-        self.assertEqual(results, {active: 'cancelled', queued: 'skipped'})
-        self.assertEqual(self.send('again', True)['text'], '2:again')
+        results = {r['turn_id']: r for r in self.rows('transcript.jsonl') if r['role'] == 'assistant'}
+        self.assertEqual({turn: row['stopReason'] for turn, row in results.items()},
+                         {active: 'cancelled', queued: 'skipped'})
+        self.assertIs(results[active]['cancel_requested'], True)
+        self.assertNotIn('cancel_requested', results[queued])
+        again = self.send('again', True)
+        self.assertEqual(again['text'], '2:again')
+        self.assertNotIn('cancel_requested', again)
 
     def test_fail_closed(self):
         proc = self.call('start', 'fake', '--name', 'task', '--cwd', str(self.root), '--model', 'bad', check=False)
@@ -438,6 +508,7 @@ class SessionTests(unittest.TestCase):
         row = json.loads(result.stdout)
         self.assertEqual(row['stopReason'], 'interrupted')
         self.assertTrue(row['error'])
+        self.assertIs(row['cancel_requested'], True)
 
     def assert_untrusted(self, path, run, *args):
         before = path.lstat()
