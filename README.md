@@ -1,0 +1,129 @@
+# pi-acp
+
+Persistent [Pi](https://github.com/earendil-works/pi) subagent sessions over
+the [Agent Client Protocol](https://agentclientprotocol.com) (ACP), with
+fail-closed model verification.
+
+Most agent harnesses can spawn subagents but cannot pin *which* model and
+thinking level a subagent actually runs. pi-acp fixes that for Pi: each lane
+(`sol` = develop, `astra` = review) pins an exact model ID + thought level,
+verifies both against the live ACP session audit before every send, and
+refuses to prompt at all on any mismatch. Sessions are persistent daemons, so
+follow-ups send only the delta instead of replaying full context.
+
+## Pieces
+
+| File | What it is |
+|---|---|
+| `pi_subagent.py` | Lane wrapper: `run` / `spawn` / `send` / `wait` / `status` / `close` / `cancel` for the pinned `sol` and `astra` lanes. JSON in/out. |
+| `acp_session.py` | Persistent session daemon + CLI (`start`, `send`, `steer`, `status`, `events`, `cancel`, `close`, `resume`, `wait`, `permission`, `list`). Unix only. |
+| `acp.py` | One-turn ACP client over NDJSON; also the shared protocol/redaction layer. |
+| `agents.json` | Adapter registry (command + env per agent). Override with `ACP_AGENTS_JSON`. |
+| `SKILL.md` | Agent-facing usage notes (drop into your harness's skill dir). |
+
+## Install
+
+Prerequisites: Python 3.10+, Node.js 22+, and the Pi coding agent
+(`npm install -g @earendil-works/pi-coding-agent`, with your model provider
+already configured in Pi — credentials live in Pi's config, never in this
+repo).
+
+Note: this repo is the *client/session layer*. The ACP adapter it drives is
+the separate upstream [`pi-acp`](https://github.com/svkozak/pi-acp) package,
+pinned in `package.json`.
+
+```bash
+git clone https://github.com/zulcoding/pi-acp.git
+cd pi-acp
+npm install                 # pinned pi-acp adapter (see package.json)
+export PATH="$PWD/node_modules/.bin:$PATH"
+```
+
+Pi model IDs are provider-specific (usually `provider/model`). Point the
+lanes at your provider:
+
+```bash
+export PI_ACP_SOL_MODEL="myprovider/gpt-6.2-sol"      # default: gpt-6.2-sol
+export PI_ACP_ASTRA_MODEL="myprovider/gpt-6.3-astra"  # default: gpt-6.3-astra
+export PI_ACP_SOL_THOUGHT="high"                      # default: high
+export PI_ACP_ASTRA_THOUGHT="high"                    # default: high; use max if your adapter exposes it
+```
+
+Any model IDs work — the lane names are just labels for "develop" and
+"review". What matters is that verification is exact: if the session reports
+a different effective model or thought level than the lane pins, spawn/send
+fails closed and no prompt is delivered.
+
+## Usage
+
+One-shot (session stays open for delta follow-ups):
+
+```bash
+python3 pi_subagent.py run sol   --name myproj-sol-1   --cwd /path/to/repo --file brief.md --permission allow
+python3 pi_subagent.py run astra --name myproj-astra-1 --cwd /path/to/repo --file review-brief.md
+```
+
+Explicit lifecycle:
+
+```bash
+python3 pi_subagent.py spawn sol --name myproj-sol-1 --cwd /path/to/repo --permission allow
+python3 pi_subagent.py send myproj-sol-1 --file brief.md --wait
+python3 pi_subagent.py send myproj-sol-1 --prompt "<delta only>" --wait
+python3 pi_subagent.py status myproj-sol-1   # model/thought verified, context used/size
+python3 pi_subagent.py close myproj-sol-1
+```
+
+Lower level, without lane pinning:
+
+```bash
+python3 acp_session.py start pi --name s1 --cwd /path/to/repo --model myprovider/some-model --thought-level high
+python3 acp_session.py send s1 --prompt "hello" --wait
+python3 acp.py run pi --cwd /path/to/repo --model myprovider/some-model --prompt "hello"   # single turn, no daemon
+```
+
+## Safety properties
+
+- **Fail-closed lanes.** Spawn and every send re-verify role, agent, exact
+  model, exact thought level, daemon instance, and permission mode against
+  the session audit. Mismatch ⇒ error, no prompt sent. A lane that verified
+  at spawn but drifts later blocks already-queued turns too.
+- **Review lane is read-only by construction.** `astra` refuses
+  `--permission allow`. Default permission everywhere is `deny`;
+  `--permission ask` surfaces tool-permission requests for a monitor to
+  approve/deny with single-use tokens (timeout denies).
+- **Context cap.** Lane sessions cap context at 272k tokens (with headroom):
+  a send that would cross the cap returns `context_blocked` instead of
+  silently compacting or truncating. Start a fresh session instead.
+- **Secret hygiene.** Adapter params are untrusted: secret-like keys and
+  credential-bearing headers are redacted before anything is written to
+  event logs or diagnostics; adapter stderr is discarded rather than
+  surfaced raw. Session state lives in `~/.local/state/pi-acp/sessions`
+  (override `ACP_SESSION_DIR`) with owner-only permissions.
+- **Honest accounting.** ACP `usage_update` is context occupancy, not
+  in/out/cache token splits; those fields are reported as `null`, never
+  estimated.
+
+Optional: an agent entry in `agents.json` may declare
+`surrogate_env`/`surrogate_envs` + `surrogate_script` — a local script that
+prints a credential on stdout, injected only into the child process
+environment. Nothing credential-shaped belongs in `agents.json` itself.
+
+## Tests
+
+Offline, no credentials, fake ACP adapter:
+
+```bash
+python3 -m unittest discover -v
+```
+
+## Limitations
+
+- Unix only (the session daemon uses Unix sockets/`fcntl`).
+- Thought-level values depend on what your Pi/adapter exposes; an
+  unexposed level fails verification rather than silently downgrading.
+- One writer per session; parallel lanes should use disjoint
+  working directories/worktrees.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

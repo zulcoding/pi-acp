@@ -1,0 +1,982 @@
+#!/usr/bin/env python3
+"""Run one ACP turn over NDJSON; stdout is answer, stderr is summary."""
+import argparse
+import json
+import os
+import re
+import secrets
+import select
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REGISTRY = os.path.join(HERE, 'agents.json')
+# Optional credential-provider scripts may be declared per agent in
+# agents.json (surrogate_env / surrogate_envs + surrogate_script). The
+# script prints the credential on stdout; it is passed only through the
+# child process environment and never logged or persisted by this layer.
+
+_REDACTED = '[redacted]'
+_SECRET_KEY = re.compile(r'(secret|password|passwd|authorization|cookie|api[_-]?key|access[_-]?token|refresh[_-]?token|bearer|credential)|^token$', re.I)
+_HEADER_NAME = r'(?:(?:proxy[-_])?authorization|(?:set[-_])?cookie|(?:x[-_])?api[-_]?key)'
+_HEADER_CONTAINER = r'(?:(?:raw|request|response|http|proxy)[-_ ]?)?headers'
+_HEADER_FIELD = rf'(?:{_HEADER_NAME}|{_HEADER_CONTAINER})'
+_HEADER_RECORD_KEY = r'(?:name|key|header[-_]?name)'
+_HEADER_KEY = re.compile(_HEADER_NAME, re.I)
+_HEADER_FIELDS = re.compile(_HEADER_FIELD, re.I)
+_RECORD_KEY = re.compile(_HEADER_RECORD_KEY, re.I)
+# Header containers may mix formats or carry unknown credential-bearing custom headers.
+# Drop the whole container. Also recognize stand-alone fields, pairs, and name/value records.
+_SECRET_HEADER = re.compile(rf'''(?ix)
+    (?: (?P<pair_open>[\[(])\s*(?P<pair_quote>\\*["'])\s*{_HEADER_NAME}\s*(?P=pair_quote)\s*,\s*
+      | (?P<key_quote>\\*["'])\s*{_HEADER_FIELD}\s*(?P=key_quote)\s*[:=]\s*
+      | \b{_HEADER_FIELD}[ \t]*[:=][ \t]* )
+''')
+_SECRET_RECORD = re.compile(rf'''(?ix)
+    (?P<key_quote>\\*["']|\b){_HEADER_RECORD_KEY}(?P=key_quote)\s*:\s*
+    (?P<name_quote>\\*["']|\b)\s*{_HEADER_NAME}\s*(?P=name_quote)(?=\s*[,}}]|\s*$)
+''')
+_ARRAY_HEADER = re.compile(rf'''(?ix)
+    [,\[]\s*(?P<quote>\\*["'])\s*{_HEADER_NAME}\s*(?P=quote)\s*(?=[,\])]|$)
+''')
+_QUOTE = re.compile(r'''(\\*)(["'])''')
+_STRUCTURAL = re.compile(r'''\\+["'`]?|["'`\[\]{}()]''')
+_CLOSE_DELIMITER = {'[': ']', '{': '}', '(': ')'}
+_END_OF_LINE = re.compile(r'[^\r\n]*')
+_VALUE_SPACE = re.compile(r'\s*')
+_CONTAINER_SUFFIX = re.compile(r'[ \t]*(?:[,}\])\r\n]|$)')
+_JSON_SCALAR = re.compile(r'(?:null|true|false|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)(?=\s*[,}\]]|\s*$)')
+
+
+def _header_value_end(text, start, quote_slashes, pair_open):
+    """Skip the entire value, respecting nesting and escaped quotes. Fail closed if truncated."""
+    delimiters = [_CLOSE_DELIMITER[pair_open]] if pair_open else []
+    quote = None
+    for match in _STRUCTURAL.finditer(text, start):
+        token = match[0]
+        if token[-1] in ('"', "'", '`') and len(token) == quote_slashes + 1:
+            if quote is None:
+                quote = token[-1]
+            elif quote == token[-1]:
+                quote = None
+                if not delimiters:
+                    return match.end()
+        elif quote is None:
+            if token in _CLOSE_DELIMITER:
+                delimiters.append(_CLOSE_DELIMITER[token])
+            elif delimiters and token == delimiters[-1]:
+                delimiters.pop()
+                if not delimiters:
+                    return match.start() if pair_open else match.end()
+    return len(text)
+
+
+def _redact_header_records(text):
+    parts, pos = [], 0
+    while record := _SECRET_RECORD.search(text, pos):
+        quote = record['key_quote'] or record['name_quote'] or '"'
+        slashes = len(quote) - 1
+        stack, string = [], None
+        for token in _STRUCTURAL.finditer(text, pos, record.start()):
+            ch = token[0][-1]
+            if ch in ('"', "'", '`') and len(token[0]) == slashes + 1:
+                string = ch if string is None else None if string == ch else string
+            elif string is None:
+                if token[0] in _CLOSE_DELIMITER:
+                    stack.append((token[0], token.start()))
+                elif stack and token[0] == _CLOSE_DELIMITER[stack[-1][0]]:
+                    stack.pop()
+        if not stack or stack[-1][0] != '{' or string is not None:
+            # Can't bound the record: don't echo a possibly earlier value.
+            return _REDACTED
+        start = stack[-1][1]
+        end = _header_value_end(text, start, slashes, None)
+        parts.extend((text[pos:start], f'{quote}{_REDACTED}{quote}'))
+        pos = end
+    parts.append(text[pos:])
+    return ''.join(parts)
+
+
+def _redact_headers(text):
+    text = _redact_header_records(text)
+    parts, pos = [], 0
+    while match := _SECRET_HEADER.search(text, pos):
+        start = match.end()
+        pair = match['pair_quote']
+        key_quote = match['key_quote']
+        quoted_value = _QUOTE.match(text, start) if key_quote else None
+        quote = quoted_value[0] if quoted_value else key_quote or pair or '"'
+        if not key_quote and not pair:
+            # Node's util.inspect uses bare keys for containers, which may start on the next line.
+            container_start = _VALUE_SPACE.match(text, start).end()
+            if text[container_start:container_start + 1] in _CLOSE_DELIMITER:
+                start = container_start
+        if pair:
+            end = _header_value_end(text, start, len(quote) - 1, match['pair_open'])
+            # The contents may be an alternating raw header list, not one pair.
+            parts.extend((text[pos:match.start()], f'{quote}{_REDACTED}{quote}'))
+            pos = end + (end < len(text))
+            continue
+        if quoted_value or text[start:start + 1] in _CLOSE_DELIMITER:
+            end = _header_value_end(text, start, len(quote) - 1, None)
+            if not key_quote and end < len(text) and not _CONTAINER_SUFFIX.match(text, end):
+                end = _END_OF_LINE.match(text, end).end()  # also scrub trailing plain header data
+            replacement = f'{quote}{_REDACTED}{quote}' if key_quote else _REDACTED
+        elif key_quote:
+            scalar = _JSON_SCALAR.match(text, start)
+            if not scalar:
+                return _REDACTED  # malformed structured value; its end is unknown
+            end = scalar.end()
+            replacement = f'{quote}[redacted]{quote}'
+        else:
+            # Plain headers can contain arbitrary auth schemes and multiple cookies.
+            end = _END_OF_LINE.match(text, start).end()
+            replacement = '[redacted]'
+        parts.extend((text[pos:start], replacement))
+        pos = end
+    parts.append(text[pos:])
+    output = ''.join(parts)
+    # A remaining array member may be an alternating raw header list without a field name.
+    return _REDACTED if _ARRAY_HEADER.search(output) else output
+
+
+_SECRET_VALUE = re.compile(r'''(?ix)
+    (?P<label>\b(?:[\w.-]+[_-])?(?:authorization(?=[ \t]*=)|(?:set[-_]?cookie|cookie)(?=[ \t]*=)|api[-_ ]?keys?|
+        (?:(?:access|refresh|auth|session|id)[-_ ]?tokens?|token)|passwords?|passwd|secrets?|credentials?)
+        (?:\s+(?:provided|is))?["']?\s*[:=]\s*|\bbearer\s+)
+    (?:\[redacted\]|(?:bearer|basic)\s+[^\s,;"']+|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s,;&]+)
+''')
+
+
+def _redact_scalar(match):
+    label = match['label']
+    if _SECRET_HEADER.fullmatch(label):
+        return match[0]  # let the header scrubber consume the entire value, not just one token
+    value = match[0][len(label):]
+    quote = value[0] if value.startswith(('"', "'")) and value.endswith(value[0]) else ''
+    return f'{label}{quote}{_REDACTED}{quote}'
+
+
+def redact_diagnostic(text):
+    """Scrub labeled credentials in untrusted errors before storing, printing or truncating."""
+    return _SECRET_VALUE.sub(_redact_scalar, _redact_headers(text))
+
+
+def redact_secrets(obj):
+    """Best-practice: adapter params are untrusted; never persist secret-like values in events."""
+    if isinstance(obj, dict):
+        if any(_RECORD_KEY.fullmatch(str(k).strip()) and isinstance(v, str) and _HEADER_KEY.fullmatch(v.strip())
+               for k, v in obj.items()):
+            return _REDACTED
+        return {k: (_REDACTED if _HEADER_FIELDS.fullmatch(str(k).strip()) or _SECRET_KEY.search(str(k))
+                    else redact_secrets(v)) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        if len(obj) >= 2 and any(isinstance(v, str) and _HEADER_KEY.fullmatch(v.strip()) for v in obj):
+            return _REDACTED  # raw headers or a name/value pair; don't assume consistent arity
+        return [redact_secrets(v) for v in obj]
+    return redact_diagnostic(obj) if isinstance(obj, str) else obj
+
+EVENT_MAP = dict(agent_message_chunk='message', agent_thought_chunk='thought',
+                 user_message_chunk='user_message', available_commands_update='commands',
+                 current_mode_update='mode', config_option_update='config',
+                 session_info_update='session_info', usage_update='usage')
+
+
+def load_registry():
+    with open(os.environ.get('ACP_AGENTS_JSON', REGISTRY)) as f:
+        return json.load(f)['agents']
+
+
+def expand(s):
+    return os.path.expandvars(os.path.expanduser(s))
+
+
+class PromptBlocked(Exception):
+    """A local dispatch check rejected a prompt before it reached the adapter."""
+    def __init__(self, stop, message):
+        super().__init__(message)
+        self.stop = stop
+
+
+class AdapterRPCError(RuntimeError):
+    def __init__(self, method, error):
+        details = error if isinstance(error, dict) else {}
+        self.code = details.get('code')
+        self.adapter_message = details.get('message') if details else error
+        if not isinstance(self.adapter_message, str) or not self.adapter_message:
+            self.adapter_message = f'{method} failed without an adapter error message'
+        # Keep structured error data and labeled secrets out of all diagnostics.
+        self.adapter_message = redact_diagnostic(self.adapter_message)
+        super().__init__(f'{method} error: {self.adapter_message}')
+
+
+class ACPClient:
+    def __init__(self, agent_name, spec, events_out, permission='deny', env=None, deadline=None, quiet=False, thought_level=None, permission_timeout=180):
+        self.thought_level = thought_level
+        self.last_usage = None
+        self.last_activity = None  # reader publishes one (monotonic, wall) snapshot per inbound RPC
+        self.usage_seq = 0
+        self.agent, self.spec, self.events_out, self.permission = agent_name, spec, events_out, permission
+        self.env, self.deadline, self.quiet = env or {}, deadline, quiet
+        self.capabilities, self.agent_info, self.session_model = {}, None, {}
+        self.session_options_supported = False
+        self.pre_session_options = None
+        self.prompt_gate = threading.Lock()
+        self.next_id, self.event_count = 1, 0
+        self.pending, self.counts = {}, {}
+        self.text_parts = []
+        self.lock, self.write_lock, self.event_lock = (threading.Lock() for _ in range(3))
+        self.reader_closed = self.reader_failed = self.closing = self.close_ok = False
+        self.prompt_active = self.cancelling = False
+        self.answered = set()
+        self.prompt_deadline = 0
+        self.proc = self.reader = self.runtime = self.session_id = self.prompt_slot = None
+        self.prompt_scope = self.prompt_cancelled = None
+        self.model_audit = self.cancel_ack = None
+        self.permission_timeout = permission_timeout
+        self.pending_permissions = {}
+        self.permission_changed = threading.Condition(self.lock)
+        self.permission_worker = None
+        self.live_config = None
+        self.steering_supported = False
+
+    def remaining(self, cap):
+        return cap if self.deadline is None else max(0, min(cap, self.deadline - time.monotonic()))
+
+    def start(self):
+        env = dict(os.environ)
+        env.update({k: expand(v) for k, v in self.spec.get('env', {}).items()})
+        env.update(self.env)
+        scripts = dict(self.spec.get('surrogate_envs', {}))
+        if self.spec.get('surrogate_env'):
+            if not self.spec.get('surrogate_script'):
+                raise RuntimeError('surrogate_env requires an explicit surrogate_script')
+            scripts[self.spec['surrogate_env']] = self.spec['surrogate_script']
+        for name, script in scripts.items():
+            try:
+                out = subprocess.run(['python3', expand(script)], capture_output=True,
+                                     text=True, timeout=self.remaining(60))
+            except (subprocess.TimeoutExpired, UnicodeError):
+                raise RuntimeError(f'surrogate fetch failed for {name}') from None
+            if out.returncode or not out.stdout.strip():
+                raise RuntimeError(f'surrogate fetch failed for {name}')
+            env[name] = out.stdout.strip()
+        self.proc = subprocess.Popen([expand(c) for c in self.spec['command']],
+            # Adapter stderr bypasses protocol redaction; only surface sanitized diagnostics.
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            encoding='utf-8', env=env, start_new_session=True)
+        os.set_blocking(self.proc.stdin.fileno(), False)
+        self.reader = threading.Thread(target=self._reader, daemon=True)
+        self.reader.start()
+
+    def _send(self, msg, deadline=None):
+        if deadline is None:
+            deadline = time.monotonic() + self.remaining(2)
+        if not self.write_lock.acquire(timeout=max(0, deadline - time.monotonic())):
+            raise TimeoutError('adapter write timed out')
+        try:
+            fd = self.proc.stdin.fileno()
+            data = memoryview((json.dumps(msg) + '\n').encode())
+            while data:
+                left = deadline - time.monotonic()
+                if left <= 0 or not select.select([], [fd], [], left)[1]:
+                    raise TimeoutError('adapter write timed out')
+                try:
+                    data = data[os.write(fd, data):]
+                except BlockingIOError:
+                    continue
+        finally:
+            self.write_lock.release()
+
+    def request(self, method, params, timeout, cancelled=None, *, permission_scope=None,
+                dispatch_check=None, steer_scope=None):
+        deadline = time.monotonic() + self.remaining(timeout)
+        prompt = method == 'session/prompt'
+        with self.lock:
+            if self.reader_closed:
+                raise RuntimeError('adapter transport closed')
+            rid, self.next_id = self.next_id, self.next_id + 1
+            slot = [threading.Event(), None, None]
+            self.pending[rid] = slot
+        try:
+            message = dict(jsonrpc='2.0', id=rid, method=method, params=params)
+            if prompt:
+                with self.prompt_gate:
+                    if cancelled is not None and cancelled.is_set():
+                        return {'stopReason': 'cancelled'}
+                    with self.lock:
+                        if self.reader_closed or self.closing or self.prompt_active:
+                            raise RuntimeError('adapter unavailable for prompt')
+                        if dispatch_check is not None:
+                            dispatch_check(self.live_config, self.last_usage)
+                        self.prompt_slot = slot
+                        self.prompt_scope = permission_scope
+                        self.prompt_cancelled = cancelled
+                        self.answered.clear()
+                        self.prompt_active, self.cancelling = True, False
+                        self.prompt_deadline = deadline
+                    self._send(message, min(deadline, time.monotonic() + 5) if cancelled is not None else deadline)
+            elif steer_scope is not None:
+                with self.prompt_gate, self.lock:
+                    if self.prompt_scope != steer_scope or not self._prompt_accepts_permission_locked():
+                        return {'outcome': 'promptRequired'}
+                    if dispatch_check is not None:
+                        dispatch_check(self.live_config, self.last_usage)
+                    self._send(message, min(deadline, time.monotonic() + 2))
+            else:
+                self._send(message, deadline)
+            if not slot[0].wait(max(0, deadline - time.monotonic())):
+                raise TimeoutError(f'{method} timed out')
+        except TimeoutError:
+            if prompt:
+                try:
+                    self.cancel_current()
+                    if slot[0].wait(self.remaining(3)) and isinstance(slot[1], dict):
+                        self.cancel_ack = slot[1].get('stopReason')
+                except (OSError, ValueError):
+                    pass
+            raise
+        finally:
+            with self.lock:
+                self.pending.pop(rid, None)
+                if prompt and self.prompt_slot is slot:
+                    self._finish_prompt_locked()
+        if slot[2] is not None:
+            raise AdapterRPCError(method, slot[2])
+        return slot[1]
+
+    def notify(self, method, params):
+        self._send(dict(jsonrpc='2.0', method=method, params=params))
+
+    def _reader(self):
+        try:
+            for line in self.proc.stdout:
+                if not line.strip():
+                    continue
+                msg = json.loads(line)
+                if (not isinstance(msg, dict) or msg.get('jsonrpc') != '2.0' or
+                        ('id' in msg and type(msg['id']) not in (int, str, type(None)))):
+                    raise ValueError('invalid RPC envelope')
+                if 'method' in msg:
+                    if not isinstance(msg['method'], str) or not isinstance(msg.get('params', {}), dict):
+                        raise ValueError('invalid RPC method')
+                elif 'id' not in msg or ('result' in msg) == ('error' in msg):
+                    raise ValueError('invalid RPC response')
+                self.last_activity = (time.monotonic(), time.time())
+                if 'method' in msg:
+                    if 'id' in msg:
+                        self._handle_agent_request(msg)
+                    else:
+                        self._handle_notification(msg)
+                else:
+                    with self.lock:
+                        slot = self.pending.pop(msg['id'], None)
+                        if slot:
+                            slot[1:3] = msg.get('result'), msg.get('error')
+                            if slot is self.prompt_slot:
+                                self._finish_prompt_locked()
+                            slot[0].set()
+        except Exception:
+            self.reader_failed = True
+        finally:
+            with self.lock:
+                self.reader_failed |= not self.closing
+                self.reader_closed = True
+                self._finish_prompt_locked()
+                for slot in self.pending.values():
+                    slot[2] = {'message': 'adapter transport failed'}
+                    slot[0].set()
+                self.pending.clear()
+
+    def _finish_prompt_locked(self):
+        self.prompt_active = False
+        self.prompt_slot = self.prompt_scope = self.prompt_cancelled = None
+        self.pending_permissions.clear()  # never send an old reply into the next prompt
+        self.permission_changed.notify_all()
+
+    def _prompt_accepts_permission_locked(self):
+        return (self.prompt_active and not self.cancelling and not self.closing and not self.reader_closed
+                and time.monotonic() < self.prompt_deadline
+                and (self.prompt_cancelled is None or not self.prompt_cancelled.is_set()))
+
+    def _emit(self, kind, data):
+        with self.event_lock:
+            self.event_count += 1
+            self.counts[kind] = self.counts.get(kind, 0) + 1
+            self.events_out.write(json.dumps(dict(ts=round(time.time(), 3), agent=self.agent, type=kind, data=redact_secrets(data))) + '\n')
+            self.events_out.flush()
+
+    def _handle_notification(self, msg):
+        method, params = msg['method'], msg.get('params', {})
+        if method == 'session/update':
+            update = params['update']
+            kind = update['sessionUpdate']
+            session_id = params.get('sessionId')
+            if self.session_id is not None and session_id != self.session_id:
+                return
+            if kind == 'agent_message_chunk' and update['content'].get('type') == 'text':
+                text = update['content']['text']
+                if not isinstance(text, str):
+                    raise ValueError('invalid text chunk')
+                self.text_parts.append(text)
+            if kind in ('usage_update', 'config_option_update'):
+                with self.lock:
+                    if self.session_id is not None and session_id != self.session_id:
+                        return
+                    if kind == 'config_option_update':
+                        # Config option updates are full snapshots (ACP replaces the list).
+                        # Ignore pre-session announcements; setup response verifies the config.
+                        if self.session_id is not None:
+                            self.live_config = {o['id']: o.get('currentValue') for o in update.get('configOptions') or []
+                                                if isinstance(o, dict) and isinstance(o.get('id'), str)}
+                    else:
+                        self._update_usage_locked(update, session_id)
+            self._emit(EVENT_MAP.get(kind, kind), update)
+        elif method.startswith('_') and method.rsplit('/',1)[-1] in ('usage','model_audit','compaction') and '/' in method:
+            kind = method.split('/')[1]
+            if kind == 'model_audit':
+                self.model_audit = params
+            self._emit(kind, params)
+        else:
+            self._emit('notification', dict(method=method, params=params))
+
+    def _update_usage_locked(self, update, session_id):
+        self.usage_seq += 1
+        # Context occupancy only; in/out/cache split is not exposed.
+        self.last_usage = dict(used=update.get('used'), size=update.get('size'),
+                               cost=update.get('cost'), seq=self.usage_seq, session_id=session_id,
+                               observed_ts=time.time(), semantics='context_occupancy',
+                               input_tokens=None, output_tokens=None,
+                               cache_read_tokens=None, cache_write_tokens=None)
+
+    def _handle_agent_request(self, msg):
+        method, rid = msg['method'], msg['id']
+        if method != 'session/request_permission':
+            self._emit('unsupported_request', dict(method=method))
+            self._send(dict(jsonrpc='2.0', id=rid, error=dict(code=-32601, message='not supported')))
+            return
+        params = msg.get('params', {})
+        options = params.get('options')
+        if (not isinstance(options, list) or not all(isinstance(o, dict) and
+                isinstance(o.get('optionId'), str) and o['optionId'] for o in options) or
+                len({o['optionId'] for o in options}) != len(options)):
+            options = []
+        with self.permission_changed:
+            if self.prompt_active and (rid in self.answered or rid in self.pending_permissions):
+                return  # one RPC response per ID per prompt, even on duplicate requests
+            now = time.monotonic()
+            valid = (self.session_id is not None and params.get('sessionId') == self.session_id
+                     and self._prompt_accepts_permission_locked() and rid is not None)
+            if self.permission == 'ask' and valid and self.prompt_scope and options and len(self.pending_permissions) < 32:
+                tc = params.get('toolCall')
+                tc = tc if isinstance(tc, dict) else {}
+                generation, turn_id = self.prompt_scope
+                info = dict(request_id=str(rid), generation=generation, turn_id=turn_id,
+                            tool=str(tc.get('title') or tc.get('kind') or 'tool')[:160],
+                            kind=tc.get('kind'), options=[o.get('kind') for o in options],
+                            requested_at=time.time())
+                tokens = {decision: secrets.token_urlsafe(24) for decision in ('approve', 'deny')}
+                self.pending_permissions[rid] = dict(info=info, tokens=tokens, options=options,
+                    scope=self.prompt_scope, decision=None, actor=None,
+                    expires=min(now + self.permission_timeout, self.prompt_deadline))
+                self._emit('permission_pending', info)  # never record decision tokens
+                if self.permission_worker is None:
+                    self.permission_worker = threading.Thread(target=self._resolve_permissions, daemon=True)
+                    self.permission_worker.start()
+                self.permission_changed.notify()
+                return
+            data = self._reply_permission_locked(rid, options, 'approve' if valid and self.permission == 'allow' else None,
+                                                 cancelled=not valid)
+        self._emit('permission', data)
+
+    def _reply_permission_locked(self, rid, options, decision, *, cancelled=False, expires=None):
+        choice = None
+        if not cancelled:
+            if decision == 'approve':
+                choice = next((o for o in options if o.get('kind') == 'allow_once'), None)
+            choice = choice or next((o for o in options if o.get('kind') == 'reject_once'), None)
+        outcome = dict(outcome='selected', optionId=choice['optionId']) if choice else dict(outcome='cancelled')
+        deadline = time.monotonic() + self.remaining(0.25)
+        if choice and choice.get('kind') == 'allow_once':
+            deadline = min(deadline, self.prompt_deadline, expires if expires is not None else self.prompt_deadline)
+        self._send(dict(jsonrpc='2.0', id=rid, result=dict(outcome=outcome)), deadline)
+        if self.prompt_active:
+            self.answered.add(rid)
+        return dict(policy=self.permission, options=[o.get('kind') for o in options],
+                    chosen=choice['kind'] if choice else 'cancelled', request_id=str(rid))
+
+    def _resolve_permissions(self):
+        # The reader only registers an ask. This worker waits for decisions/expiry
+        # so updates, prompt replies and control RPCs keep flowing in the meantime.
+        while True:
+            with self.permission_changed:
+                if self.reader_closed or self.closing:
+                    return
+                now = time.monotonic()
+                ready = next(((rid, entry) for rid, entry in self.pending_permissions.items()
+                              if entry['decision'] or now >= entry['expires']), None)
+                if ready is None:
+                    expiry = min((e['expires'] for e in self.pending_permissions.values()), default=None)
+                    self.permission_changed.wait(None if expiry is None else max(0, expiry - now))
+                    continue
+                rid, entry = ready
+                self.pending_permissions.pop(rid)
+                cancelled = not self._prompt_accepts_permission_locked()
+                decision = entry['decision'] if not cancelled and now < entry['expires'] else None
+                try:
+                    data = self._reply_permission_locked(rid, entry['options'], decision, cancelled=cancelled,
+                                                         expires=entry['expires'])
+                except (OSError, ValueError):
+                    # A failed permission write leaves the adapter state uncertain.
+                    if self.prompt_slot:
+                        self.prompt_slot[2] = {'message': 'permission reply failed'}
+                        # Remove before waking the waiter; a later prompt reply must
+                        # not overwrite the transport error in the pending slot.
+                        rid = next(key for key, slot in self.pending.items() if slot is self.prompt_slot)
+                        self.pending.pop(rid)[0].set()
+                    self._finish_prompt_locked()
+                    return
+                self._emit('permission', dict(data, decision='cancelled' if cancelled else decision or 'timeout-deny',
+                                              actor=entry['actor']))
+
+    def initialize(self, timeout=120):
+        init = self.request('initialize', dict(protocolVersion=1, clientCapabilities=dict(
+            fs=dict(readTextFile=False, writeTextFile=False), terminal=False),
+            clientInfo=dict(name='muse-acp-layer', version='0.1.0')), min(timeout, 120))
+        self.capabilities = init.get('agentCapabilities') or {}
+        meta = init.get('_meta') or {}
+        steer_meta = meta.get('steering') or (self.capabilities.get('_meta') or {}).get('steering') or {}
+        self.steering_supported = steer_meta.get('supported') is True
+        self.agent_info = init.get('agentInfo')
+        self._emit('initialize', dict(protocolVersion=init.get('protocolVersion'), agentInfo=init.get('agentInfo'),
+                                     authMethods=[a.get('id') for a in init.get('authMethods', [])]))
+    def supports_session_options(self):
+        sc = self.capabilities.get('sessionCapabilities') if isinstance(self.capabilities, dict) else None
+        return isinstance(sc, dict) and sc.get('options') is not None
+
+    @staticmethod
+    def _option_values(opt):
+        vals = []
+        for v in opt.get('options', []) or []:
+            if isinstance(v, dict) and isinstance(v.get('options'), list):
+                vals += [x.get('value') for x in v['options'] if isinstance(x, dict)]
+            elif isinstance(v, dict):
+                vals.append(v.get('value'))
+        return vals
+
+    @classmethod
+    def _thought_option(cls, options):
+        for c in options:
+            if c.get('category') == 'thought_level' or c.get('id') in ('thought_level', 'effort', 'reasoning', 'reasoning_effort'):
+                return c
+        return None
+
+    def probe_session_options(self, cwd, timeout, session_id=None):
+        # Spec: MUST NOT call session/options or send configOptions unless advertised.
+        self.session_options_supported = self.supports_session_options()
+        if not self.session_options_supported:
+            self.pre_session_options = None
+            self._emit('session_options', dict(supported=False, label='adapter does not advertise sessionCapabilities.options'))
+            return None
+        params = dict(cwd=os.path.abspath(cwd))
+        if session_id:
+            params['sessionId'] = session_id
+        resp = self.request('session/options', params, min(timeout, 60))
+        resp = resp if isinstance(resp, dict) else {}
+        self.pre_session_options = resp.get('configOptions') or []
+        self._emit('session_options', dict(supported=True, configOptions=[c.get('id') for c in self.pre_session_options],
+                                           current={c.get('id'): c.get('currentValue') for c in self.pre_session_options}))
+        return self.pre_session_options
+
+    def _initial_config_entries(self, model):
+        # Entries only for values the pre-session options actually list; others fall back to setters.
+        if not self.session_options_supported or not self.pre_session_options:
+            return []
+        desired = {}
+        if model:
+            desired['model'] = model
+        thought = self._thought_option(self.pre_session_options)
+        # If the model value is unlisted it goes through the model setter after
+        # setup, and that setter may reset thought level. Defer thought
+        # configuration until after the model setter in that case.
+        model_opt = next((o for o in self.pre_session_options if o.get('id') == 'model'), None)
+        model_via_setter = bool(model) and not (model_opt and model in self._option_values(model_opt))
+        if self.thought_level and thought and not model_via_setter:
+            desired[thought.get('id')] = self.thought_level
+        entries = []
+        for opt in self.pre_session_options:  # agent order: model before thought
+            cid = opt.get('id')
+            if cid in desired and desired[cid] in self._option_values(opt):
+                entries.append(dict(configId=cid, value=desired[cid]))
+        return entries
+
+    def new_session(self, cwd, model, timeout):
+        self.probe_session_options(cwd, timeout)
+        entries = self._initial_config_entries(model)
+        params = dict(cwd=os.path.abspath(cwd), mcpServers=[])
+        if entries:
+            params['configOptions'] = entries
+        sess = self.request('session/new', params, min(timeout, 180))
+        self._configure_session(sess['sessionId'], sess, model, timeout, 'session_new', initial_entries=entries)
+
+    def load_session(self, session_id, cwd, model, timeout):
+        if self.capabilities.get('loadSession') is not True:
+            raise RuntimeError('adapter does not support session/load')
+        self.probe_session_options(cwd, timeout, session_id=session_id)
+        entries = self._initial_config_entries(model)
+        params = dict(sessionId=session_id, cwd=os.path.abspath(cwd), mcpServers=[])
+        if entries:
+            params['configOptions'] = entries
+        sess = self.request('session/load', params, min(timeout, 180))
+        self._configure_session(session_id, sess, model, timeout, 'session_load', initial_entries=entries)
+
+    def _configure_session(self, session_id, sess, model, timeout, event, initial_entries=None):
+        with self.lock:
+            self.session_id = session_id
+        options = sess.get('configOptions', [])
+        ids = [c.get('id') for c in options]
+        models = sess.get('models') or {}
+        current = models.get('currentModelId')
+        model_config = next((c for c in options if c.get('id') == 'model'), {})
+        sample = [o.get('value') for o in model_config.get('options', [])][:20]
+        self._emit(event, dict(sessionId=self.session_id, configOptions=ids, modelOptions=sample, models=current))
+        self.session_model = dict(requested=model, effective=model_config.get('currentValue', current),
+                                  model_verified=False, currentModelId=None,
+                                  initial_model_id=current or model_config.get('currentValue'),
+                                  setter_reported_model_id=None,
+                                  verification_source='not_requested' if not model else 'pending',
+                                  configOptions=ids,
+                                  session_options_supported=bool(getattr(self, 'session_options_supported', False)),
+                                  pre_session_config={c.get('id'): c.get('currentValue') for c in (getattr(self, 'pre_session_options', None) or [])},
+                                  initial_config_entries=initial_entries or [],
+                                  modelOptions=sample or [m.get('modelId') for m in models.get('availableModels', [])][:20])
+        initial = {e.get('configId'): e.get('value') for e in (initial_entries or [])}
+        latest_options = options
+        model_setter_used = False
+        if model and 'model' in initial:
+            # configOptions is authoritative here; models.currentModelId may carry
+            # a variant suffix (codex: gpt-6-luna[high]) and is not comparable.
+            reported = [c.get('currentValue') for c in options if c.get('id') == 'model']
+            reported = [v for v in reported if v is not None]
+            if not reported or any(v != model for v in reported):
+                self._emit('model_set_failed', dict(model=model, error=f'setup response reported {reported}, requested {model}'))
+                raise ValueError(f'session setup ignored model configOption: reported {reported}, requested {model}')
+            self.session_model.update(effective=model, model_verified=True, setter_reported_model_id=reported[0],
+                                      currentModelId=reported[0], verification_source='session_options_setup')
+            self._emit('model_set', dict(model=model, model_verified=True, source='session_options_setup'))
+        elif model:
+            try:
+                if 'model' in ids:
+                    updated = self.request('session/set_config_option', dict(sessionId=self.session_id, configId='model', value=model), min(timeout, 60))
+                else:
+                    updated = self.request('session/set_model', dict(sessionId=self.session_id, modelId=model), min(timeout, 60))
+                updated = updated if isinstance(updated, dict) else {}
+                model_setter_used = True
+                if updated.get('configOptions'):
+                    latest_options = updated['configOptions']
+                reported = [c.get('currentValue') for c in (updated.get('configOptions') or [])
+                            if c.get('id') == 'model']
+                reported.append((updated.get('models') or {}).get('currentModelId'))
+                reported.append(updated.get('currentModelId'))
+                reported = [value for value in reported if value is not None]
+                if any(value != model for value in reported):
+                    raise ValueError('adapter reported a different effective model')
+                # currentModelId must reflect post-set evidence only; the pre-set
+                # value stays in initial_model_id (Luna audit mismatch fix).
+                self.session_model.update(
+                    effective=model, model_verified=bool(reported),
+                    setter_reported_model_id=reported[0] if reported else None,
+                    currentModelId=reported[0] if reported else None,
+                    verification_source='setter_response' if reported else 'acknowledged_only')
+                self._emit('model_set', dict(model=model, model_verified=bool(reported)))
+            except Exception as e:
+                self._emit('model_set_failed', dict(model=model, error='adapter rejected model setup' if self.quiet else redact_diagnostic(str(e))[:300]))
+                raise
+        if self.thought_level:
+            pre_thought = self._thought_option(getattr(self, 'pre_session_options', None) or [])
+            sent_thought_id = pre_thought.get('id') if pre_thought and pre_thought.get('id') in initial else None
+
+            def reported_for(opts, tid):
+                return [v for v in (c.get('currentValue') for c in opts if c.get('id') == tid) if v is not None]
+
+            def mark_verified(tid, source):
+                self.session_model.update(thought_level_requested=self.thought_level,
+                                          thought_level_effective=self.thought_level,
+                                          thought_level_verified=True, thought_option_id=tid,
+                                          thought_verification_source=source)
+                self._emit('thought_level_set', dict(thought_level=self.thought_level,
+                                                     thought_level_verified=True, source=source))
+
+            def set_thought_verified(tid):
+                # Explicit verified fallback: setter ack alone is not enough.
+                updated = self.request('session/set_config_option',
+                                       dict(sessionId=self.session_id, configId=tid, value=self.thought_level),
+                                       min(timeout, 60))
+                updated = updated if isinstance(updated, dict) else {}
+                reported = reported_for(updated.get('configOptions') or [], tid)
+                if not reported or any(v != self.thought_level for v in reported):
+                    raise ValueError(f'adapter reported thought_level {reported}, requested {self.thought_level}')
+                mark_verified(tid, 'setter_response')
+
+            try:
+                if sent_thought_id and not model_setter_used:
+                    # Verify against the exact ID we sent in configOptions.
+                    if sent_thought_id not in ids:
+                        # Setup response omits the sent thought ID: do not bypass
+                        # verification; fall back to a verified setter on that ID.
+                        set_thought_verified(sent_thought_id)
+                    else:
+                        reported = reported_for(options, sent_thought_id)
+                        if not reported or any(v != self.thought_level for v in reported):
+                            raise ValueError(f'session setup ignored thought configOption: reported {reported}, requested {self.thought_level}')
+                        mark_verified(sent_thought_id, 'session_options_setup')
+                else:
+                    # Thought was deferred (model setter may reset it) or never
+                    # sent initially: configure/verify only now, against the
+                    # latest config options, after any model setter.
+                    discovered = self._thought_option(latest_options) or self._thought_option(options) or pre_thought
+                    thought_id = sent_thought_id or (discovered.get('id') if discovered else None)
+                    if not thought_id:
+                        raise ValueError('adapter does not advertise thought_level config option')
+                    latest_reported = reported_for(latest_options, thought_id) if model_setter_used else []
+                    if latest_reported and all(v == self.thought_level for v in latest_reported):
+                        mark_verified(thought_id, 'model_setter_response')
+                    else:
+                        set_thought_verified(thought_id)
+            except Exception as e:
+                self._emit('thought_level_set_failed', dict(thought_level=self.thought_level, error=redact_diagnostic(str(e))[:300]))
+                raise
+    def usage_snapshot(self):
+        with self.lock:
+            return dict(self.last_usage) if self.last_usage else None
+    def config_snapshot(self):
+        with self.lock:
+            return None if self.live_config is None else dict(self.live_config)
+
+    def pending_permission_list(self):
+        with self.lock:
+            now = time.monotonic()
+            return [dict(e['info'], decision_tokens=dict(e['tokens'])) for e in self.pending_permissions.values()
+                    if self._prompt_accepts_permission_locked() and e['scope'] == self.prompt_scope and not e['decision'] and now < e['expires']]
+
+    def decide_permission(self, request_id, decision, actor='monitor', *, token=None, scope=None):
+        if decision not in ('approve', 'deny'):
+            raise ValueError('decision must be approve or deny')
+        if not isinstance(token, str) or not token.isascii():
+            return False
+        with self.permission_changed:
+            if not self._prompt_accepts_permission_locked() or scope != self.prompt_scope:
+                return False
+            now = time.monotonic()
+            for rid, entry in self.pending_permissions.items():
+                if (str(rid) == str(request_id) and entry['scope'] == scope and not entry['decision']
+                        and now < entry['expires'] and secrets.compare_digest(token, entry['tokens'][decision])):
+                    entry['decision'], entry['actor'] = decision, str(actor)[:80]
+                    entry['tokens'].clear()
+                    self.permission_changed.notify()
+                    return True
+            return False
+
+    def intercept_capabilities(self):
+        # Honest flags (T3/codex-acp concept, clean-room): never claim
+        # active steering unless adapter advertised _meta.steering.
+        return dict(supportsInterrupt=True,
+                    supportsActiveSteering=bool(getattr(self, 'steering_supported', False)),
+                    supportsSteeringByInterruptRestart=True,
+                    supportsQueuedMessages=True,
+                    permissionReverseRequest=True)
+
+    def steer_native(self, prompt, timeout=30, *, scope=None, dispatch_check=None):
+        if not getattr(self, 'steering_supported', False):
+            raise ValueError('adapter does not advertise _meta.steering.supported')
+        return self.request('_session/steering',
+            dict(sessionId=self.session_id,
+                 prompt=[dict(type='text', text=prompt)],
+                 _meta=dict(steering=dict(idleBehavior='promptRequired'))),
+            min(timeout, 60), **(dict(steer_scope=scope, dispatch_check=dispatch_check) if scope is not None else {}))
+
+    def cancel_current(self, *, scope=None, cancelled=None):
+        with self.prompt_gate, self.permission_changed:
+            if self.prompt_active and scope is not None and scope != self.prompt_scope:
+                return False
+            if cancelled is not None:
+                cancelled.set()  # also covers a turn reserved but not yet sent
+            if not self.prompt_active or self.cancelling:
+                return False
+            self.cancelling = True
+            if self.prompt_cancelled is not None:
+                self.prompt_cancelled.set()
+            # Revoke all decisions before sending cancel. Send the notification
+            # before releasing the blocked tool, so it cannot resume the prompt.
+            entries = list(self.pending_permissions.items())
+            self.pending_permissions.clear()
+            self.permission_changed.notify_all()
+            self.notify('session/cancel', {'sessionId': self.session_id})
+            for rid, entry in entries:
+                data = self._reply_permission_locked(rid, entry['options'], None, cancelled=True)
+                self._emit('permission', dict(data, decision='cancelled'))
+            return True
+
+    def prompt_turn(self, prompt, timeout, cancelled=None, *, permission_scope=None, dispatch_check=None):
+        self.text_parts.clear()
+        self.cancel_ack = None
+        try:
+            budget = self.remaining(timeout)
+            result = self.request('session/prompt', dict(sessionId=self.session_id, prompt=[dict(type='text', text=prompt)]),
+                                  budget - min(3, budget * 0.2), cancelled,
+                                  permission_scope=permission_scope, dispatch_check=dispatch_check)
+            return result.get('stopReason', 'unknown'), ''.join(self.text_parts)
+        except TimeoutError:
+            self._emit('timeout', dict(timeout=timeout, cancelAck=self.cancel_ack))
+            raise
+
+    def run_turn(self, cwd, prompt, model, timeout):
+        if self.deadline is None:
+            self.deadline = time.monotonic() + timeout
+        self.initialize(timeout)
+        self.new_session(cwd, model, timeout)
+        return self.prompt_turn(prompt, timeout)[0]
+
+    def kill_group(self, sig):
+        try:
+            os.killpg(self.proc.pid, sig)
+        except ProcessLookupError:
+            pass
+
+    def close(self):
+        try:
+            if not self.proc or self.close_ok:
+                return self.proc.returncode if self.proc else None
+            with self.permission_changed:
+                self.closing = self.cancelling = True
+                self.permission_changed.notify_all()
+            if self.permission_worker:
+                self.permission_worker.join(0.5)
+            self.proc.stdin.close()  # no buffered writes
+            for sig, grace in ((None, 1.5), (signal.SIGTERM, 0.4)):
+                if sig:
+                    self.kill_group(sig)
+                until = time.monotonic() + grace
+                while time.monotonic() < until:
+                    try:
+                        if os.waitid(os.P_PID, self.proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+                            break
+                    except ChildProcessError:
+                        break
+                    time.sleep(0.02)
+                else:
+                    continue
+                break
+            self.kill_group(signal.SIGKILL)  # even if the leader has exited
+            rc = self.proc.wait(timeout=0.8)
+            if self.reader:
+                self.reader.join(0.8)
+            self.close_ok = self.reader is None or not self.reader.is_alive()
+            if self.close_ok:
+                self.proc.stdout.close()
+            return rc
+        finally:
+            if self.runtime:
+                self.runtime.cleanup()
+
+
+def private_events(path):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError('events path must be a regular file')
+        os.fchmod(fd, 0o600)
+        os.ftruncate(fd, 0)
+        return os.fdopen(fd, 'w')
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    sub = ap.add_subparsers(dest='cmd', required=True)
+    sub.add_parser('list')
+    r = sub.add_parser('run')
+    r.add_argument('agent')
+    r.add_argument('--cwd', default='.')
+    r.add_argument('--prompt')
+    r.add_argument('--file')
+    r.add_argument('--model')
+    r.add_argument('--thought-level', help='ACP thought_level config value, e.g. max')
+    r.add_argument('--timeout', type=int, default=600)
+    r.add_argument('--permission', choices=['deny', 'allow', 'ask'], default='deny')
+    r.add_argument('--events', help='JSONL events file (default stderr)')
+    r.add_argument('--env', action='append', default=[], metavar='KEY=VAL')
+    a = ap.parse_args()
+    agents = load_registry()
+    if a.cmd == 'list':
+        for name, spec in agents.items():
+            print(f"{name}: {spec.get('description', '')} [{' '.join(spec['command'])}]")
+        return 0
+    if a.agent not in agents:
+        r.error(f"unknown agent {a.agent}; known: {', '.join(agents)}")
+    if a.file:
+        with open(a.file) as f:
+            prompt = f.read()
+    else:
+        prompt = a.prompt
+    if not prompt or len(prompt) // 4 > 272000:
+        r.error('prompt required and must not exceed estimated 272k tokens')
+    env = {}
+    for item in a.env:
+        key, sep, value = item.partition('=')
+        if not sep or not re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*', key):
+            r.error('--env requires KEY=VAL')
+        env[key] = value
+    if a.timeout <= 0:
+        r.error('--timeout must be positive')
+    model = a.model if a.model is not None else agents[a.agent].get('default_model')
+    model = None if model == 'none' else model
+    events = private_events(a.events) if a.events else sys.stderr
+    t0 = time.monotonic()
+    if a.permission == 'ask':
+        raise SystemExit('--permission ask needs acp_session.py daemon + monitor; one-turn run has no approval path')
+    client = ACPClient(a.agent, agents[a.agent], events, a.permission, env, t0 + a.timeout, thought_level=a.thought_level)
+    stop = error = rc = None
+
+    def interrupted(*_):
+        raise KeyboardInterrupt
+
+    previous = {sig: signal.signal(sig, interrupted) for sig in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        client.start()
+        stop = client.run_turn(a.cwd, prompt, model, a.timeout)
+    except KeyboardInterrupt:
+        error = 'interrupted'
+    except Exception as e:
+        error = redact_diagnostic(f'{type(e).__name__}: {e}')
+    finally:
+        for sig in previous:
+            signal.signal(sig, signal.SIG_IGN)
+        try:
+            rc = client.close()
+        except Exception:
+            error = 'adapter cleanup failed'
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+        if a.events and (not client.reader or not client.reader.is_alive()):
+            events.close()
+    text = ''.join(client.text_parts)
+    print(json.dumps(dict(agent=a.agent, model=model, stopReason=stop, error=error,
+        elapsed_s=round(time.monotonic() - t0, 1), events=client.event_count, event_counts=client.counts,
+        adapter_exit=rc, sessionId=client.session_id, text_chars=len(text), reader_failed=client.reader_failed,
+        cleanup_ok=client.close_ok, model_audit=client.model_audit, cancel_ack=client.cancel_ack, usage=client.usage_snapshot(), session_model=client.session_model)), file=sys.stderr)
+    if text:
+        print(text)
+    return 0 if stop == 'end_turn' and not error and rc == 0 and client.close_ok and not client.reader_failed else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

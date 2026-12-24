@@ -1,0 +1,1 @@
+{"agents":{"pi":{"command":["pi-acp"],"description":"Pi via the pi-acp ACP adapter (npm install in this repo, node_modules/.bin on PATH). Configure your model provider in Pi itself; set PI_ACP_SOL_MODEL / PI_ACP_ASTRA_MODEL to your provider/model IDs."}}}

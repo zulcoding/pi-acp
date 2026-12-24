@@ -1,0 +1,462 @@
+"""Offline integration tests for the CLI, daemon and persistent ACP transport."""
+import io
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+import acp_session
+from acp_session import Session
+
+CLI = Path(__file__).with_name('acp_session.py')
+FAKE = '''
+import json, sys, os, subprocess
+from pathlib import Path
+if os.environ.get('TEST_DESCENDANT'):
+    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+    (Path(os.environ['TEST_CWD']) / 'child-pid').write_text(str(child.pid))
+sid = 'fake-session'
+count = 0
+pending = None
+ignore_cancel = False
+review_model = 'gpt-6.2-sol'
+review_thought = 'high'
+
+def send(**msg):
+    print(json.dumps(dict(jsonrpc='2.0', **msg)), flush=True)
+
+def update(kind, **data):
+    send(method='session/update', params=dict(sessionId=sid, update=dict(sessionUpdate=kind, **data)))
+
+def config(model=None, thought=None):
+    return [dict(id='model', currentValue=model or review_model),
+            dict(id='thought_level', currentValue=thought or review_thought)]
+
+def finish(stop='end_turn', choice=''):
+    global pending
+    update('agent_message_chunk', content=dict(type='text', text=f'{count}:{choice}'))
+    send(id=pending, result=dict(stopReason=stop))
+    pending = None
+
+for line in sys.stdin:
+    m = json.loads(line)
+    method, rid, p = m.get('method'), m.get('id'), m.get('params', {})
+    if method == 'initialize':
+        result = dict(protocolVersion=1, agentCapabilities=dict(loadSession=True, promptCapabilities={}),
+                      agentInfo=dict(name='fake', version='1'), _meta=dict(steering=dict(supported=True)))
+    elif method == 'session/new':
+        result = dict(sessionId=sid, models=dict(currentModelId='base'))
+        if os.environ.get('TEST_PI'):
+            result['configOptions'] = config()
+            update('usage_update', used=0, size=272000)
+    elif method == 'session/set_config_option':
+        if p['configId'] == 'model':
+            review_model = p['value']
+        else:
+            review_thought = p['value']
+        result = dict(configOptions=config())
+    elif method == 'session/load':
+        assert p['sessionId'] == sid and p['mcpServers'] == []
+        count = int((Path(p['cwd']) / 'count').read_text())
+        result = dict(models=dict(currentModelId='base'))
+    elif method == 'session/set_model':
+        if p['modelId'] == 'bad':
+            send(id=rid, error=dict(code=-32602, message='bad model'))
+            continue
+        values = {'wrong': 'base', 'matching': 'matching'}
+        result = (dict(configOptions=[dict(id='model', currentValue=values[p['modelId']])])
+                  if p['modelId'] in values else {})
+    elif method == 'session/prompt':
+        assert p['sessionId'] == sid and pending is None
+        pending = rid
+        count += 1
+        (Path(os.environ['TEST_CWD']) / 'count').write_text(str(count))
+        prompt = p['prompt'][0]['text']
+        update('tool_call', toolCallId='test', title='fake tool')
+        ignore_cancel = prompt == 'ignore-cancel'
+        if prompt in ('permission', 'allow-only'):
+            options = [dict(optionId='yes', kind='allow_once')]
+            if prompt == 'permission':
+                options.append(dict(optionId='no', kind='reject_once'))
+            send(id='perm', method='session/request_permission', params=dict(sessionId=sid, options=options))
+            update('plan', entries=[])
+        elif prompt not in ('long', 'ignore-cancel', 'drift-on-cancel'):
+            if os.environ.get('TEST_PI') and prompt != 'no-usage':
+                update('usage_update', used=272000 if prompt == 'fill-context' else 1000, size=272000)
+            if prompt == 'drift':
+                update('config_option_update', configOptions=config(thought='low'))
+            finish(choice=prompt)
+        continue
+    elif method == '_session/steering':
+        if p['prompt'][0]['text'] == 'hold-steer':
+            from threading import Thread
+            import time
+            def reply_later(id):
+                release = Path(os.environ['TEST_CWD']) / 'release-steer'
+                deadline = time.monotonic() + 10
+                while not release.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                send(id=id, result=dict(outcome='failed'))
+            Thread(target=reply_later, args=(rid,), daemon=True).start()
+            update('plan', entries=[])
+            continue
+        result = dict(outcome='failed')
+    elif method == 'session/cancel':
+        if pending is not None and not ignore_cancel:
+            if os.environ.get('TEST_PI'):
+                update('usage_update', used=1000, size=272000)
+                if prompt == 'drift-on-cancel':
+                    update('config_option_update', configOptions=config(thought='low'))
+            finish('cancelled')
+        continue
+    elif rid == 'perm':
+        if pending is not None:
+            finish(choice=m['result']['outcome'].get('optionId'))
+        continue
+    else:
+        raise AssertionError(m)
+    send(id=rid, result=result)
+'''
+
+
+class SessionTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix='acps-')
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        script = self.root / 'fake.py'
+        script.write_text(FAKE)
+        registry = self.root / 'agents.json'
+        spec = dict(command=[sys.executable, str(script)])
+        registry.write_text(json.dumps(dict(agents=dict(fake=spec, pi=dict(spec, env=dict(TEST_PI='1'))))))
+        self.env = dict(os.environ, ACP_SESSION_DIR=str(self.root / 'sessions'), ACP_AGENTS_JSON=str(registry),
+                        TEST_CWD=str(self.root))
+        self.path = self.root / 'sessions' / 'task'
+        self.addCleanup(self.cleanup_session)
+
+    def cleanup_session(self):
+        if (self.path / 'control.sock').exists():
+            self.call('close', 'task', check=False)
+
+    def call(self, *args, check=True):
+        proc = subprocess.run([sys.executable, str(CLI), *args], env=self.env, capture_output=True,
+                              text=True, timeout=15)
+        if not check:
+            return proc
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout)
+
+    def start(self, *args):
+        return self.call('start', 'fake', '--name', 'task', '--cwd', str(self.root), '--timeout', '10', *args)
+
+    def send(self, prompt, wait=False):
+        return self.call('send', 'task', '--prompt', prompt, *(['--wait'] if wait else []))
+
+    def rows(self, file):
+        return [json.loads(line) for line in (self.path / file).read_text().splitlines()]
+
+    def until(self, predicate):
+        end = time.monotonic() + 5
+        while time.monotonic() < end:
+            if predicate():
+                return
+            time.sleep(0.05)
+        self.fail('condition timed out')
+
+    def test_fifo_and_same_session(self):
+        start = self.start('--model', 'good', '--env', 'SECRET=mock-secret')
+        first = self.send('first')
+        second = self.call('steer', 'task', '--prompt', 'second')
+        self.assertIn('queued-next-turn', second['note'])
+        self.assertEqual(self.send('third', True)['text'], '3:third')
+        rows = [r for r in self.rows('transcript.jsonl') if r['role'] == 'assistant']
+        self.assertEqual([(r['turn_id'], r['text']) for r in rows[:2]],
+                         [(first['turn_id'], '1:first'), (second['turn_id'], '2:second')])
+        state = self.call('status', 'task')
+        self.assertEqual(state['sessionId'], start['sessionId'])
+        self.assertEqual(state['model_effective'], 'good')
+        self.assertIs(state['model_verified'], False)
+        self.assertIs(state['model_audit']['model_verified'], False)
+        self.assertEqual(state['turns_completed'], 3)
+        state_text = (self.path / 'state.json').read_text()
+        self.assertNotIn('third', state_text)
+        self.assertNotIn('mock-secret', state_text)
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o700)
+        for p in self.path.iterdir():
+            self.assertEqual(p.stat().st_mode & 0o777, 0o600, p)
+
+    def test_permission_and_events(self):
+        self.start()
+        self.assertEqual(self.send('permission', True)['text'], '1:no')
+        events = self.rows('events.jsonl')
+        self.assertTrue({'message', 'tool_call', 'permission'} <= {e['type'] for e in events})
+        permission = next(e['data'] for e in events if e['type'] == 'permission')
+        self.assertEqual(permission['chosen'], 'reject_once')
+        self.assertEqual(self.call('events', 'task', '--tail', '1')['type'], 'message')
+
+    def test_permission_replay_and_scoped_cancel(self):
+        self.start('--permission', 'ask')
+        first = self.send('permission')['turn_id']
+        self.until(lambda: any(e['type'] == 'plan' for e in self.rows('events.jsonl')))
+        info, = self.call('status', 'task')['pending_permissions']
+        self.assertEqual(info['turn_id'], first)
+        first_token = info['decision_tokens']['approve']
+        self.call('permission', 'task', '--request-id', 'perm', '--decision', 'approve', '--token', first_token)
+        self.assertEqual(self.call('wait', 'task', '--turn', first)['text'], '1:yes')
+        second = self.send('permission')['turn_id']
+        self.until(lambda: any(p['turn_id'] == second for p in self.call('status', 'task')['pending_permissions']))
+        self.assertEqual(self.call('permission', 'task', '--request-id', 'perm', '--decision', 'approve',
+                                   '--token', first_token, check=False).returncode, 1)
+        queued = self.send('queued')['turn_id']
+        self.assertEqual(self.call('cancel', 'task', '--turn', first, check=False).returncode, 1)
+        reply = self.call('cancel', 'task', '--turn', second)
+        self.assertTrue(reply['cancel_sent'])
+        self.assertEqual(reply['skipped'], 0)
+        self.assertEqual(self.call('wait', 'task', '--turn', second)['stopReason'], 'cancelled')
+        self.assertEqual(self.call('wait', 'task', '--turn', queued)['text'], '3:queued')
+        events = self.rows('events.jsonl')
+        self.assertEqual([e['data']['chosen'] for e in events if e['type'] == 'permission'], ['allow_once', 'cancelled'])
+        for file in ('state.json', 'transcript.jsonl', 'events.jsonl'):
+            self.assertNotIn(first_token, (self.path / file).read_text())
+
+    def start_sol(self):
+        return self.call('start', 'pi', '--name', 'task', '--cwd', str(self.root),
+                         '--role', 'sol', '--model', 'gpt-6.2-sol', '--thought-level', 'high')
+
+    def test_lane_and_context_cap(self):
+        bad = self.call('start', 'pi', '--name', 'task', '--cwd', str(self.root),
+                        '--role', 'astra', '--model', 'gpt-6.3-astra', '--thought-level', 'high',
+                        '--permission', 'allow', check=False)
+        self.assertIn('cannot use permission allow', bad.stderr)
+        state = self.start_sol()
+        self.assertIs(state['lane']['verified'], True)
+        self.assertEqual(self.call('send', 'task', '--lane-instance', 'wrong', '--prompt', 'x', check=False).returncode, 1)
+        self.assertEqual(self.send('fill-context', True)['text'], '1:fill-context')
+        blocked = json.loads(self.call('send', 'task', '--wait', '--prompt', 'not sent', check=False).stdout)
+        self.assertEqual(blocked['stopReason'], 'context_blocked')
+        self.assertFalse(blocked['completed_successfully'])
+        self.assertEqual((self.root / 'count').read_text(), '1')
+        self.assertEqual(self.call('status', 'task')['status'], 'idle')
+
+    def test_lane_drift_blocks_an_already_queued_turn(self):
+        self.start_sol()
+        active = self.send('drift-on-cancel')['turn_id']
+        self.until(lambda: (self.root / 'count').exists())
+        queued = self.send('queued')['turn_id']
+        self.call('cancel', 'task', '--turn', active)
+        blocked = self.call('wait', 'task', '--turn', queued, check=False)
+        self.assertEqual(json.loads(blocked.stdout)['stopReason'], 'lane_blocked')
+        self.assertIs(self.call('status', 'task')['lane']['verified'], False)
+        self.assertIn('lane verification failed', self.call('send', 'task', '--prompt', 'x', check=False).stderr)
+        self.assertEqual((self.root / 'count').read_text(), '1')
+
+    def test_native_steering_reader_and_cancel(self):
+        self.start('--permission', 'ask')
+        active = self.send('permission')['turn_id']
+        self.until(lambda: self.call('status', 'task')['pending_permissions'])
+        with subprocess.Popen([sys.executable, str(CLI), 'steer', 'task', '--mode', 'native',
+                               '--prompt', 'hold-steer'], env=self.env, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True) as proc:
+            self.until(lambda: sum(e['type'] == 'plan' for e in self.rows('events.jsonl')) >= 2)
+            queued = self.send('next')['turn_id']
+            try:
+                self.assertTrue(self.call('cancel', 'task', '--turn', active)['cancel_sent'])
+                self.until(lambda: self.call('status', 'task')['status'] == 'idle')
+                time.sleep(0.6)  # beyond the queue condition's periodic timeout
+                self.assertEqual((self.root / 'count').read_text(), '1')
+                self.assertIsNone(proc.poll(), 'cancel should run before the native steer resolves')
+            finally:
+                (self.root / 'release-steer').touch()
+            _, err = proc.communicate(timeout=5)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn('did not confirm native steering', err)
+        self.assertEqual(self.call('wait', 'task', '--turn', queued)['text'], '2:next')
+
+    def test_cancel_running_and_skip_queue(self):
+        self.start()
+        active = self.send('long')['turn_id']
+        self.until(lambda: any(e['type'] == 'tool_call' for e in self.rows('events.jsonl')))
+        queued = self.send('queued')['turn_id']
+        reply = self.call('cancel', 'task')
+        self.assertTrue(reply['cancel_sent'])
+        self.assertEqual(reply['skipped'], 1)
+        self.until(lambda: self.call('status', 'task')['status'] == 'idle')
+        results = {r['turn_id']: r['stopReason'] for r in self.rows('transcript.jsonl') if r['role'] == 'assistant'}
+        self.assertEqual(results, {active: 'cancelled', queued: 'skipped'})
+        self.assertEqual(self.send('again', True)['text'], '2:again')
+
+    def test_fail_closed(self):
+        proc = self.call('start', 'fake', '--name', 'task', '--cwd', str(self.root), '--model', 'bad', check=False)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(self.call('status', 'task')['status'], 'error')
+        self.assertFalse((self.path / 'control.sock').exists())
+        self.assertIn('model_set_failed', {e['type'] for e in self.rows('events.jsonl')})
+        self.assertNotEqual(self.call('resume', 'task', check=False).returncode, 0)
+
+    def test_model_mismatch(self):
+        proc = self.call('start', 'fake', '--name', 'task', '--cwd', str(self.root),
+                         '--model', 'wrong', check=False)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertEqual(self.call('status', 'task')['status'], 'error')
+        self.assertFalse((self.path / 'control.sock').exists())
+
+    def test_model_match(self):
+        state = self.start('--model', 'matching')
+        self.assertIs(state['model_verified'], True)
+        self.assertEqual(state['model_effective'], 'matching')
+
+    def test_wait_unknown_and_timeout(self):
+        self.start()
+        unknown = self.call('wait', 'task', '--turn', '2', check=False)
+        self.assertEqual(unknown.returncode, 1)
+        self.assertIn('unknown turn ID', unknown.stderr)
+        active = self.send('long')['turn_id']
+        timed = self.call('wait', 'task', '--turn', active, '--timeout', '1', check=False)
+        self.assertEqual(timed.returncode, 1)
+        self.assertIn('timed out waiting', timed.stderr)
+        self.assertEqual(json.loads(timed.stderr)['turn_id'], active)
+        queued_timeout = self.call('send', 'task', '--prompt', 'queued', '--wait', '--timeout', '1', check=False)
+        queued = json.loads(queued_timeout.stderr)['turn_id']
+        self.assertEqual(json.loads(queued_timeout.stderr)['status'], 'wait_timeout')
+        self.call('cancel', 'task', '--turn', active)
+        self.assertEqual(self.call('wait', 'task', '--turn', queued)['text'], '2:queued')
+        self.assertEqual((self.root / 'count').read_text(), '2')
+    def test_close_without_cancel_ack(self):
+        self.start()
+        turn = self.send('ignore-cancel')['turn_id']
+        self.until(lambda: any(e['type'] == 'tool_call' for e in self.rows('events.jsonl')))
+        self.call('close', 'task')
+        result = self.call('wait', 'task', '--turn', turn, check=False)
+        self.assertEqual(result.returncode, 1)
+        row = json.loads(result.stdout)
+        self.assertEqual(row['stopReason'], 'interrupted')
+        self.assertTrue(row['error'])
+
+    def test_untrusted_paths(self):
+        self.start()
+        link = self.path.parent / 'link'
+        link.symlink_to(self.path, target_is_directory=True)
+        for args in [('status',), ('send', '--prompt', 'never sent'), ('events',),
+                     ('wait', '--turn', '2'), ('cancel',), ('close',)]:
+            with self.subTest(args=args):
+                proc = self.call(args[0], 'link', *args[1:], check=False)
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn('untrusted session path', proc.stderr)
+        for path, mode, args in [(self.path.parent, 0o755, ('status', 'task')),
+                                 (self.path, 0o755, ('events', 'task')),
+                                 (self.path / 'control.sock', 0o666, ('cancel', 'task'))]:
+            old_mode = path.stat().st_mode & 0o777
+            try:
+                path.chmod(mode)
+                self.assertIn('untrusted session path', self.call(*args, check=False).stderr)
+            finally:
+                path.chmod(old_mode)
+
+    @unittest.skipUnless(Path('/proc/self/stat').is_file(), 'requires Linux procfs')
+    def test_close_cleans_adapter_descendant(self):
+        self.env['TEST_DESCENDANT'] = '1'
+        self.start()
+        pid = int((self.root / 'child-pid').read_text())
+        proc = Path(f'/proc/{pid}/stat')
+        self.assertTrue(proc.exists())
+        self.call('close', 'task')
+
+        def exited():
+            try:
+                return proc.read_text().rsplit(')', 1)[1].split()[0] == 'Z'
+            except FileNotFoundError:
+                return True
+
+        self.until(exited)
+
+    def test_one_turn_cli(self):
+        def run(prompt, *args):
+            return subprocess.run([sys.executable, str(CLI.with_name('acp.py')), 'run', 'fake',
+                                   '--cwd', str(self.root), '--prompt', prompt, *args],
+                                  env=self.env, capture_output=True, text=True, timeout=10)
+
+        ok = run('allow-only', '--model', 'good')
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertEqual(ok.stdout.strip(), '1:None')
+        self.assertIn('cancelled', ok.stderr)
+        bad = run('hello', '--model', 'wrong')
+        self.assertEqual(bad.returncode, 1)
+        self.assertEqual(bad.stdout, '')
+        self.assertIn('different effective model', bad.stderr)
+        timed = run('ignore-cancel', '--timeout', '1')
+        self.assertEqual(timed.returncode, 1)
+        self.assertIn('timed out', timed.stderr)
+
+    def test_stale_resume_and_close(self):
+        start = self.start()
+        self.send('before', True)
+        active = self.send('long')['turn_id']
+        self.until(lambda: (self.root / 'count').read_text() == '2')
+        queued = self.send('queued')['turn_id']
+        os.kill(start['daemon_pid'], signal.SIGKILL)
+        self.until(lambda: self.call('status', 'task').get('stale'))
+        self.assertEqual(self.call('list')[0]['status'], 'error')
+        resumed = self.call('resume', 'task')
+        self.assertEqual(resumed['sessionId'], start['sessionId'])
+        for turn in (active, queued):
+            result = self.call('wait', 'task', '--turn', turn, '--timeout', '1', check=False)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(json.loads(result.stdout)['stopReason'], 'interrupted')
+        self.assertEqual(self.send('after', True)['text'], '3:after')
+        self.assertIn('session_load', {e['type'] for e in self.rows('events.jsonl')})
+        self.assertEqual(self.call('close', 'task')['status'], 'closed')
+        self.assertFalse((self.path / 'control.sock').exists())
+        # An orphan can remain a zombie under some container init processes.
+        def exited():
+            proc = Path(f"/proc/{resumed['daemon_pid']}/stat")
+            try:
+                return proc.read_text().rsplit(')', 1)[1].split()[0] == 'Z'
+            except FileNotFoundError:
+                return True
+        self.until(exited)
+
+
+class WorkerTests(unittest.TestCase):
+    def test_terminal_persistence_failure_and_cleanup(self):
+        client = Mock(reader_closed=False, close_ok=True)
+        client.prompt_turn.return_value = ('end_turn', 'response')
+        session = Session(None, client, dict(status='idle', timeout=10, turns_completed=0), io.StringIO())
+        with patch('acp_session.atomic_state'), patch.object(session, 'finish', side_effect=OSError('disk full')):
+            session.worker.start()
+            session.action(dict(action='send', prompt='test'))
+            session.worker.join(2)
+            self.assertFalse(session.worker.is_alive())
+            self.assertEqual(session.action(dict(action='status'))['status'], 'error')
+            with self.assertRaisesRegex(ValueError, 'not accepting'):
+                session.action(dict(action='send', prompt='another test'))
+        with patch('acp_session.atomic_state', side_effect=OSError('disk full')):
+            with self.assertRaisesRegex(ValueError, 'persistence failure'):
+                session.shutdown()
+        client.close.assert_called_once_with()
+
+
+    def test_partial_transcript_recovery(self):
+        stream = io.StringIO()
+        stream.write(json.dumps(dict(role='user', turn_id='t1', text='hi')) + '\n')
+        stream.write('{"role":"assistant","turn_id":"t1","tex')
+        self.assertEqual(acp_session.recover_transcript(stream), 1)
+        rows = [json.loads(line) for line in stream.getvalue().splitlines()]
+        self.assertEqual(rows[-1]['stopReason'], 'interrupted')
+
+    def test_broken_transcript_not_appended(self):
+        session = Session(None, Mock(), dict(status='idle', timeout=10, turns_completed=0), io.StringIO())
+        with patch('acp_session.dump_line', side_effect=OSError('partial')):
+            with self.assertRaises(OSError):
+                session.record(dict(role='user', turn_id='t1'))
+        with self.assertRaisesRegex(OSError, 'partial write'):
+            session.record(dict(role='assistant', turn_id='t1'))
+
+
+if __name__ == '__main__':
+    unittest.main()

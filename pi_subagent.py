@@ -1,0 +1,317 @@
+#!/usr/bin/env python3
+"""Pi ACP subagents: a develop lane and a review lane on Pi over ACP.
+
+Each lane pins an exact model + thought level (configurable via
+PI_ACP_SOL_MODEL / PI_ACP_ASTRA_MODEL / PI_ACP_*_THOUGHT) and verifies
+role, model and thought level with the session daemon before each send.
+Verification is fail-closed: on any mismatch no prompt is sent.
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+ACP = Path(__file__).resolve().parent / "acp_session.py"
+sys.path.insert(0, str(ACP.parent))
+from acp import redact_diagnostic
+
+ROLES = {
+    "sol": dict(model=os.environ.get("PI_ACP_SOL_MODEL", "gpt-6.2-sol"),
+                thought=os.environ.get("PI_ACP_SOL_THOUGHT", "high"), job="develop"),
+    "astra": dict(model=os.environ.get("PI_ACP_ASTRA_MODEL", "gpt-6.3-astra"),
+                  thought=os.environ.get("PI_ACP_ASTRA_THOUGHT", "high"), job="review"),
+}
+DEFAULT_WAIT = 1800
+PROCESS_GRACE = 120
+SCHEMA_VERSION = 1  # wrapper output; also used when the daemon predates versioning
+
+
+class CallError(Exception):
+    def __init__(self, error, **details):
+        error = redact_diagnostic(error)
+        super().__init__(error)
+        self.details = {"ok": False, "schema_version": SCHEMA_VERSION, "error_class": "adapter_error",
+                        "error": error, **details}
+
+
+def last_json(text):
+    try:
+        return json.loads(text.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return None
+
+
+def call(*args, timeout=120):
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(ACP), *args],
+            capture_output=True, text=True, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        raise CallError(f"ACP {args[0]} subprocess timed out after {timeout}s", status="subprocess_timeout",
+                        error_class="timeout") from None
+    except OSError as exc:
+        raise CallError(f"could not run ACP {args[0]}: {exc}") from None
+    result = last_json(proc.stdout)
+    if proc.returncode:
+        # ACP can emit a terminal transcript row (e.g. context_blocked) on
+        # stdout even though the turn did not complete successfully.
+        if args[0] == "wait" and isinstance(result, dict) and result.get("role") == "assistant":
+            return result
+        reported = last_json(proc.stderr)
+        if isinstance(reported, dict) and reported.get("status") == "wait_timeout":
+            raise CallError(reported["error"], status="wait_timeout", turn_id=reported["turn_id"], error_class="timeout")
+        details = reported if isinstance(reported, dict) and reported.get("error") else (
+            result if isinstance(result, dict) else {})
+        if args[0] == "cancel" and details.get("cancel_send_error"):
+            failure = {key: details[key] for key in ("status", "lifecycle", "turn_id", "skipped", "cancel_sent",
+                       "cancel_send_error", "cancel_send_error_class", "error_class") if key in details}
+            raise CallError(details["cancel_send_error"], **failure)
+        err = details.get("error") or details.get("last_error") or redact_diagnostic(proc.stderr.strip())[:500]
+        diagnostics = {key: details[key] for key in ("cleanup_error", "cleanup_error_class") if key in details}
+        if args[0] == "close" and details.get("cleanup_error") and not details.get("terminal_error"):
+            err = details["cleanup_error"]
+            error_class = details.get("cleanup_error_class")
+        else:
+            error_class = details.get("error_class")
+        raise CallError(err or f"ACP {args[0]} exited {proc.returncode}",
+                        error_class=error_class or "adapter_error", **diagnostics)
+    if not isinstance(result, dict):
+        raise CallError(f"ACP {args[0]} returned no valid JSON response")
+    return result
+
+
+def compact(state):
+    audit = state.get("model_audit") or {}
+    usage = (state.get("last_usage") or {}).get("after") or {}
+    lane = state.get("lane") or {}
+    status = state.get("status")
+    lifecycle = ("stale" if state.get("stale") else "busy" if status == "running" else
+                 "starting" if status == "error" and state.get("last_error") == "starting" else status)
+    return {
+        "schema_version": state.get("schema_version", SCHEMA_VERSION),
+        "name": state.get("name"),
+        "status": status,
+        "lifecycle": state.get("lifecycle", lifecycle),
+        "last_activity_at": state.get("last_activity_at"),
+        "silence_seconds": state.get("silence_seconds"),
+        "silence_state": state.get("silence_state", "ok"),
+        "turn_started_at": state.get("turn_started_at"),
+        "turn_elapsed_seconds": state.get("turn_elapsed_seconds"),
+        "error_class": state.get("error_class", "adapter_error" if state.get("last_error") and lifecycle != "starting" else "none"),
+        "last_error": state.get("last_error"),
+        "stale": state.get("stale", False),
+        "role": state.get("role"),
+        "permission": state.get("permission"),
+        "lane_verified": lane.get("verified"),
+        "lane_instance": lane.get("instance", state.get("daemon_instance")),
+        "model": lane.get("model", audit.get("effective")),
+        "model_verified": state.get("model_verified") is True and audit.get("model_verified") is True,
+        "thought_level": lane.get("thought", audit.get("thought_level_effective")),
+        "thought_verified": audit.get("thought_level_verified") is True,
+        "context_used": usage.get("used"),
+        "context_size": usage.get("size"),
+        "turns_completed": state.get("turns_completed"),
+        "last_stopReason": state.get("last_stopReason"),
+        "current_turn_id": state.get("current_turn_id"),
+        "queue_length": state.get("queue_length"),
+        "terminal_error": state.get("terminal_error"),
+        "cancel_send_error": state.get("cancel_send_error"),
+        "cancel_send_error_class": state.get("cancel_send_error_class"),
+        "cleanup_error": state.get("cleanup_error"),
+        "cleanup_error_class": state.get("cleanup_error_class"),
+        "adapter_cleanup_confirmed": state.get("adapter_cleanup_confirmed"),
+        "steering_uncertain": state.get("steering_uncertain"),
+    }
+
+
+def verify_lane(state, role=None, instance=None):
+    info = compact(state)
+    role = role if role is not None else info["role"]
+    preset = ROLES.get(role)
+    lane = state.get("lane") or {}
+    if not (preset and info["role"] == lane.get("role") == role and state.get("agent") == "pi"
+            and state.get("status") in ("idle", "running")
+            and info["lane_verified"] is True and lane.get("instance") == state.get("daemon_instance")
+            and info["lane_instance"]
+            and (instance is None or instance == info["lane_instance"])
+            and info["model"] == state.get("model_effective") == preset["model"]
+            and info["model_verified"] is True and info["thought_level"] == preset["thought"]
+            and info["thought_verified"] is True and info["permission"] in ("deny", "ask", "allow")
+            and not (role == "astra" and info["permission"] == "allow")):
+        raise CallError("Pi subagent lane verification failed; no prompt sent", error_class="lane_blocked", session=info)
+    return info
+
+
+def close_spawned(name, instance):
+    return compact(call("close", name, "--lane-instance", instance))
+
+
+def spawn(role, name, cwd, permission, timeout):
+    if role == "astra" and permission == "allow":
+        raise CallError("Astra review sessions cannot use --permission allow", error_class="lane_blocked")
+    preset = ROLES[role]
+    state = call(
+        "start", "pi", "--name", name, "--cwd", cwd,
+        "--role", role, "--model", preset["model"], "--thought-level", preset["thought"],
+        "--permission", permission, "--timeout", str(timeout),
+        timeout=timeout + PROCESS_GRACE,
+    )
+    try:
+        info = verify_lane(state, role)
+    except CallError as exc:
+        instance = state.get("daemon_instance")
+        if instance:
+            try:
+                close_spawned(name, instance)
+            except CallError as cleanup:
+                exc.details.update(cleanup_diagnostics(cleanup))
+            else:
+                exc.details["closed"] = True
+        raise
+    return {"ok": True, "job": preset["job"], **info}
+
+
+def wait_for_turn(name, turn_id, timeout):
+    try:
+        return call("wait", name, "--turn", turn_id, "--timeout", str(timeout),
+                    timeout=timeout + PROCESS_GRACE)
+    except CallError as exc:
+        exc.details.update(turn_id=turn_id, name=name)
+        raise
+
+
+def send(name, prompt, file, wait, timeout, role=None, instance=None):
+    info = verify_lane(call("status", name), role, instance)
+    args = ["send", name, "--lane-instance", info["lane_instance"]]
+    args += ["--file", file] if file is not None else ["--prompt", prompt]
+    if timeout is not None:
+        args += ["--timeout", str(timeout)]
+    result = call(*args)
+    turn_id = result.get("turn_id")
+    if not isinstance(turn_id, str) or not turn_id:
+        raise CallError("ACP send did not return an accepted turn ID", name=name)
+    if wait:
+        result = wait_for_turn(name, turn_id, timeout if timeout is not None else DEFAULT_WAIT)
+        if isinstance(result.get("usage"), dict) and result["usage"].get("fresh_this_turn"):
+            usage = result["usage"].get("after") or {}
+            info.update(context_used=usage.get("used"), context_size=usage.get("size"))
+    return {"ok": True, "turn_id": turn_id, "session": info, "result": result,
+            "completed_successfully": result.get("completed_successfully") if wait else None}
+
+
+def cleanup_diagnostics(cleanup):
+    return dict(cleanup_error=cleanup.details.get("cleanup_error") or str(cleanup),
+                cleanup_error_class=cleanup.details.get("cleanup_error_class") or cleanup.details["error_class"])
+
+
+def run(role, name, cwd, permission, prompt, file, timeout, close):
+    spawned = spawn(role, name, cwd, permission, timeout)
+    out = None
+    try:
+        out = send(name, prompt, file, True, timeout, role, spawned["lane_instance"])
+        out["spawned"] = spawned
+    finally:
+        if close:
+            primary = sys.exc_info()[1]
+            try:
+                closed = close_spawned(name, spawned["lane_instance"])
+            except CallError as cleanup:
+                diagnostics = cleanup_diagnostics(cleanup)
+                if primary is None:
+                    result = out["result"]
+                    if result.get("error_class") not in (None, "none"):
+                        raise CallError(result.get("error") or result.get("stopReason") or "turn failed",
+                                        error_class=result["error_class"], name=name, result=result,
+                                        turn_id=out["turn_id"], **diagnostics) from None
+                    cleanup.details.update(name=name, result=result, **diagnostics)
+                    raise
+                if isinstance(primary, CallError):
+                    primary.details.update(diagnostics)
+            else:
+                if out is not None:
+                    out["closed"] = closed
+    return out
+
+
+def positive(value):
+    seconds = int(value)
+    if seconds < 1:
+        raise argparse.ArgumentTypeError("timeout must be positive")
+    return seconds
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("spawn", help="start a Sol/Astra ACP subagent session")
+    p.add_argument("role", choices=ROLES)
+    p.add_argument("--name", required=True)
+    p.add_argument("--cwd", required=True)
+    p.add_argument("--permission", choices=("deny", "allow", "ask"), default="deny")
+    p.add_argument("--timeout", type=positive, default=DEFAULT_WAIT)
+
+    p = sub.add_parser("send", help="send a brief / follow-up (delta only) to a session")
+    p.add_argument("name")
+    src = p.add_mutually_exclusive_group(required=True)
+    src.add_argument("--prompt")
+    src.add_argument("--file")
+    p.add_argument("--wait", action="store_true")
+    p.add_argument("--timeout", type=positive, help="prompt timeout; also the wait limit with --wait (default wait 1800s)")
+    p.add_argument("--role", choices=ROLES, help="require the session to match this role")
+
+    p = sub.add_parser("wait", help="retrieve a previously queued turn without sending a prompt")
+    p.add_argument("name")
+    p.add_argument("--turn", required=True)
+    p.add_argument("--timeout", type=positive, default=DEFAULT_WAIT)
+
+    p = sub.add_parser("run", help="spawn + send --wait in one go; session stays open for follow-ups")
+    p.add_argument("role", choices=ROLES)
+    p.add_argument("--name", required=True)
+    p.add_argument("--cwd", required=True)
+    src = p.add_mutually_exclusive_group(required=True)
+    src.add_argument("--prompt")
+    src.add_argument("--file")
+    p.add_argument("--permission", choices=("deny", "allow", "ask"), default="deny")
+    p.add_argument("--timeout", type=positive, default=DEFAULT_WAIT)
+    p.add_argument("--close", action="store_true", help="close the session even if send or wait fails")
+
+    for cmd in ("status", "close", "cancel"):
+        p = sub.add_parser(cmd)
+        p.add_argument("name")
+        if cmd == "cancel":
+            p.add_argument("--turn", help="cancel only this active turn")
+
+    a = parser.parse_args()
+    if a.cmd == "spawn":
+        out = spawn(a.role, a.name, a.cwd, a.permission, a.timeout)
+    elif a.cmd == "send":
+        out = send(a.name, a.prompt, a.file, a.wait, a.timeout, a.role)
+    elif a.cmd == "wait":
+        result = wait_for_turn(a.name, a.turn, a.timeout)
+        out = {"ok": True, "turn_id": a.turn, "result": result,
+               "completed_successfully": result.get("completed_successfully")}
+    elif a.cmd == "run":
+        out = run(a.role, a.name, a.cwd, a.permission, a.prompt, a.file, a.timeout, a.close)
+    elif a.cmd == "status":
+        state = call("status", a.name)
+        out = {"ok": True, **compact(state), "pending_permissions": state.get("pending_permissions", [])}
+    elif a.cmd == "cancel":
+        target = ["--turn", a.turn] if a.turn else []
+        out = {"ok": True, **call("cancel", a.name, *target)}
+    else:
+        out = {"ok": True, **compact(call(a.cmd, a.name))}
+    out.setdefault("schema_version", SCHEMA_VERSION)
+    out.setdefault("error_class", (out.get("result") or {}).get("error_class", "none"))
+    print(json.dumps(out, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except CallError as exc:
+        print(json.dumps(exc.details, ensure_ascii=False), file=sys.stderr)
+        raise SystemExit(1) from None

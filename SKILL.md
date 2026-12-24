@@ -1,0 +1,50 @@
+---
+name: pi-acp-subagent
+description: Spawn pinned-model Pi subagent sessions over ACP (develop + review lanes) with fail-closed model/thought verification
+---
+
+# Pi ACP subagents
+
+Use when a harness cannot pin which model/thought level a subagent runs.
+Two persistent Pi ACP lanes, verified exact before every send:
+
+| Role | Job | Default model | Default thought |
+|---|---|---|---|
+| `sol` | develop / implement | `$PI_ACP_SOL_MODEL` (`gpt-6.2-sol`) | `high` |
+| `astra` | review / verdict | `$PI_ACP_ASTRA_MODEL` (`gpt-6.3-astra`) | `high` |
+
+Model IDs are provider-specific in Pi (usually `provider/model`); set the
+`PI_ACP_*_MODEL` / `PI_ACP_*_THOUGHT` env vars for your provider.
+
+## Use
+
+```bash
+S=/path/to/pi-acp/pi_subagent.py
+
+# One-shot; session stays open for delta follow-ups
+python3 $S run sol   --name <project>-sol-<slice> --cwd /path/repo --file brief.md --permission allow
+python3 $S run astra --name <project>-astra-<pr>  --cwd /path/repo --file review-brief.md
+
+# Explicit lifecycle
+python3 $S spawn sol --name <name> --cwd /path/repo --permission allow
+python3 $S send <name> --file brief.md --wait
+python3 $S send <name> --prompt "<delta only>" --wait
+python3 $S status <name>
+python3 $S close <name>
+```
+
+Rules:
+
+- Verification is fail-closed: model + thought must match the lane pin
+  exactly, else nothing is prompted. Never relabel a lane that did not
+  verify (e.g. never call `high` "max").
+- `--permission allow` only for develop work in a scoped repo/worktree.
+  The review lane refuses `allow`; default is `deny`.
+- First send carries full context (files/diff, prior verdicts, CI,
+  constraints); follow-ups in the same session send the delta only.
+  Never switch lanes mid-task.
+- Lane context caps at 272k tokens; on `context_blocked`, start a fresh
+  session with a compacted brief instead of forcing the send.
+- One subagent per task, disjoint cwd/worktree per parallel lane.
+- A sent brief is not a result: verify the returned turn against the
+  actual diff/tests/CI before reporting done.
