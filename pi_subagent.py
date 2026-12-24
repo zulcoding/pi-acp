@@ -405,14 +405,26 @@ def read_doctor_json(path):
 def doctor_registry(repo):
     try:
         registry = Path(os.environ.get('ACP_AGENTS_JSON', repo / 'agents.json'))
-        command = read_doctor_json(registry)['agents']['pi']['command']
+        spec = read_doctor_json(registry)['agents']['pi']
+        command, env = spec['command'], spec.get('env', {})
         if (not isinstance(command, list) or not command or not command[0]
-                or not all(isinstance(arg, str) and '\x00' not in arg for arg in command)):
+                or not all(isinstance(arg, str) and '\x00' not in arg for arg in command)
+                or not isinstance(env, dict)
+                or not all(isinstance(k, str) and isinstance(v, str) and '\x00' not in v
+                           for k, v in env.items())):
             raise ValueError('invalid command')
-    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+    except (OSError, ValueError, KeyError, TypeError, RecursionError, AttributeError):
         return doctor_check('agents_registry', 'fail', 'Could not load a valid agents.pi.command from the registry.',
                             'Check agents.json or set ACP_AGENTS_JSON to a registry with a Pi command.'), None
-    return doctor_check('agents_registry', 'pass', 'The registry has a valid agents.pi.command.'), command[0]
+    # Mirror acp.ACPClient.start: command and registry env values expand
+    # against the parent environment; the child PATH is the registry
+    # env PATH (expanded) when set, else the parent PATH. Surrogate
+    # hooks are never run by doctor.
+    expanded = os.path.expandvars(os.path.expanduser(command[0]))
+    effective_path = (os.path.expandvars(os.path.expanduser(env['PATH']))
+                      if 'PATH' in env else os.environ.get('PATH', ''))
+    return (doctor_check('agents_registry', 'pass', 'The registry has a valid agents.pi.command.'),
+            (expanded, effective_path))
 
 
 def doctor_adapter_found(candidate, remediation=None):
@@ -428,18 +440,20 @@ def doctor_adapter_found(candidate, remediation=None):
     return doctor_check('adapter', 'pass', detail, remediation), path
 
 
-def doctor_adapter(repo, command):
-    if command is None:
+def doctor_adapter(repo, resolved):
+    if resolved is None:
         return doctor_check('adapter', 'fail', 'Cannot resolve an adapter without a valid registry.'), None
+    command, effective_path = resolved
     try:
         if '/' not in command:
-            on_path = shutil.which(command)
+            on_path = shutil.which(command, path=effective_path)
             if on_path and Path(on_path).is_file():
                 return doctor_adapter_found(Path(on_path))
             candidate = repo / 'node_modules' / '.bin' / command
-            remediation = "Add this repo's node_modules/.bin to PATH before spawning."
+            remediation = ("Add this repo's node_modules/.bin to the adapter's effective PATH "
+                           '(registry env PATH if set, else your PATH) before spawning.')
         else:
-            candidate = Path(command).expanduser()
+            candidate = Path(command)
             remediation = None
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return doctor_adapter_found(candidate, remediation)
@@ -517,7 +531,7 @@ def doctor_lanes():
             'Configure your provider in Pi, then set each PI_ACP_*_MODEL to its provider/model ID.')
     return doctor_check('lane_config', 'pass',
                         'Both lanes have a provider-qualified model and a recognized thought level; '
-                        'model exposure and provider credentials are verified at spawn, not by doctor.')
+                        'spawn confirms model/thought fail-closed; provider auth can still fail at first prompt.')
 
 
 def doctor():

@@ -171,6 +171,32 @@ class DoctorTests(unittest.TestCase):
             self.assertEqual(self.run_doctor(expected_exit=1)['session_dir']['status'], 'fail')
         self.assertFalse(self.session_root.parent.exists())
 
+    def test_adapter_command_env_var_expands_like_runtime(self):
+        os.environ['ACP_ADAPTER_DIR'] = str(self.bin)
+        self.executable(self.bin / 'pi-acp')
+        self.write_registry(self.registry, ['$ACP_ADAPTER_DIR/pi-acp'])
+        adapter = self.run_doctor()['adapter']
+        self.assertEqual(adapter['status'], 'pass')
+        self.assertEqual(adapter['detail'], str(self.bin / 'pi-acp'))
+
+    def test_registry_path_override_excluding_adapter_fails(self):
+        self.executable(self.bin / 'pi-acp')  # on parent PATH
+        self.adapter.unlink()  # no repo-local fallback
+        self.write_registry(self.registry, ['pi-acp'], env={'PATH': '/nonexistent-doctor-dir'})
+        adapter = self.run_doctor(expected_exit=1)['adapter']
+        self.assertEqual(adapter['status'], 'fail')
+
+    def test_registry_path_override_including_adapter_passes(self):
+        custom = self.root / 'custom-bin'
+        custom.mkdir()
+        self.executable(custom / 'pi-acp')
+        self.adapter.unlink()
+        self.write_registry(self.registry, ['pi-acp'], env={'PATH': '$DOCTOR_CUSTOM_BIN'})
+        os.environ['DOCTOR_CUSTOM_BIN'] = str(custom)
+        adapter = self.run_doctor()['adapter']
+        self.assertEqual(adapter['status'], 'pass')
+        self.assertEqual(adapter['detail'], str(custom / 'pi-acp'))
+
     def test_unqualified_default_models_warn_but_exit_zero(self):
         cli.ROLES['sol']['model'] = 'gpt-6.2-sol'
         cli.ROLES['astra']['model'] = 'gpt-6.3-astra'

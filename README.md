@@ -64,9 +64,12 @@ python3 pi_subagent.py doctor
 
 Doctor checks Python, Node.js, Pi, the adapter registry and executable, the
 repo-local adapter version, session directory permissions, and lane settings.
-It checks PATH, then the repo's `node_modules/.bin`, for a bare adapter name;
-commands with `/` are checked as paths. If the adapter is found only in the
-repo, follow the PATH remediation before spawning. A lane model without a
+Adapter resolution mirrors spawn: the registry command and env values
+expand against your environment (`$ACP_ADAPTER_DIR/pi-acp` works), and a
+bare adapter name is looked up on the effective PATH (registry `env.PATH`
+if set, else your PATH), then the repo's `node_modules/.bin`. Commands
+with `/` are checked as paths. If the adapter is found only in the repo,
+follow the effective-PATH remediation before spawning. A lane model without a
 `provider/` prefix warns: set `PI_ACP_*_MODEL` to a provider/model ID you
 configured in Pi. Doctor doesn't install, start a session, or verify that
 Pi exposes the model/thought or that provider credentials work — spawn
