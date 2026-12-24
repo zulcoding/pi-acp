@@ -108,10 +108,18 @@ original result rows, including any reported context occupancy before/after
 in order without a separator. `turn_id`, the other `result` fields (including
 `usage`), and `completed_successfully` describe the final segment. If the
 limit is reached and the final stop is still `max_tokens`, the turn remains
-incomplete and `resume_exhausted` is `true`. A continuation send/wait failure
-still exits nonzero with diagnostics and the observed trace on stderr. If a
-continuation was accepted but its wait failed, the trace includes its ID and
-a `null` stop reason, but no result row for it.
+incomplete and `resume_exhausted` is `true`. Clean incomplete stops, such as
+refusal, cancellation, or `max_turn_requests`, exit 0 with `ok: true` and
+`completed_successfully: false`.
+
+A failed continuation (an error message, a non-`none` error class, or a
+`context_blocked` or `lane_blocked` stop) exits 1 with JSON diagnostics and
+the trace on stderr. Its `result` is the failed row with the accumulated
+text. A continuation send/wait failure also exits 1; if the turn was
+accepted but its wait failed, the trace includes its ID and a `null` stop
+reason, but no row for it. First-turn result retrieval is unchanged: a
+failed first-turn row still returns normally, with or without opt-in.
+Omitting `--max-resumes` or setting it to `0` adds no continuation metadata.
 
 ## Safety properties
 

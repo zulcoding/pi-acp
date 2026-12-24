@@ -172,16 +172,65 @@ class AutoResumeTest(unittest.TestCase):
         self.assertEqual(out['resume_count'], 3)
         self.assertTrue(out['resume_exhausted'])
 
-    def test_context_block_on_resume_keeps_prior_text_and_stops(self):
-        self.responses = ['max_tokens', 'context_blocked']
-        out = self.send('--max-resumes', '3')
-        self.assertEqual(len(self.turns), 2)
-        self.assertEqual(out['resume_count'], 1)
-        self.assertEqual(out['stop_reasons'], self.responses)
-        self.assertEqual(out['error_class'], 'context_blocked')
-        self.assertTrue(out['result']['text'].startswith('part1'))
-        self.assertFalse(out['completed_successfully'])
-        self.assertFalse(out['resume_exhausted'])
+    def test_failed_continuation_row_raises_with_trace(self):
+        cases = [
+            (dict(stopReason='error', error_class='rate_limit_429', error='HTTP 429: retry later'),
+             'rate_limit_429', 'HTTP 429: retry later'),
+            (dict(stopReason='end_turn', error_class='none', error='provider error'),
+             'adapter_error', 'provider error'),
+            (dict(stopReason='max_tokens', error_class='timeout'), 'timeout', 'max_tokens'),
+            (dict(stopReason='context_blocked', error_class='context_blocked', error='context headroom exhausted'),
+             'context_blocked', 'context headroom exhausted'),
+            (dict(stopReason='lane_blocked'), 'lane_blocked', 'lane_blocked'),
+        ]
+        for row, error_class, error in cases:
+            with self.subTest(row=row):
+                self.turns.clear()
+                self.responses = ['max_tokens', dict(row, text='partial2', completed_successfully=False)]
+                with self.assertRaises(wrapper.CallError) as raised:
+                    wrapper.send('task', 'original', None, True, 10, max_resumes=3)
+                details = raised.exception.details
+                self.assertEqual(len(self.turns), 2)
+                self.assertFalse(details['ok'])
+                self.assertEqual((details['error_class'], details['error']), (error_class, error))
+                self.assertEqual((details['name'], details['turn_id']), ('task', 'T2'))
+                self.assertEqual(details['resume_count'], 1)
+                self.assertEqual(details['resumed_turn_ids'], ['T2'])
+                self.assertEqual(details['stop_reasons'], ['max_tokens', row['stopReason']])
+                self.assertEqual([segment['text'] for segment in details['segments']], ['part1', 'partial2'])
+                self.assertEqual(details['result'], dict(details['segments'][1], text='part1partial2'))
+                self.assertFalse(details['completed_successfully'])
+                self.assertFalse(details['resume_exhausted'])
+
+    def test_clean_incomplete_continuation_returns_normally(self):
+        for stop in ('refusal', 'cancelled', 'max_turn_requests'):
+            with self.subTest(stop=stop):
+                self.turns.clear()
+                self.responses = ['max_tokens', stop]
+                out = self.send('--max-resumes', '3')
+                self.assertEqual(len(self.turns), 2)
+                self.assertTrue(out['ok'])
+                self.assertFalse(out['completed_successfully'])
+                self.assertFalse(out['resume_exhausted'])
+                self.assertEqual(out['stop_reasons'], self.responses)
+
+    def test_first_turn_error_row_keeps_retrieval_semantics(self):
+        self.responses = [dict(stopReason='error', error_class='rate_limit_429', error='HTTP 429: retry later',
+                               text='partial1', completed_successfully=False)]
+        for args in ((), ('--max-resumes', '0'), ('--max-resumes', '2')):
+            with self.subTest(args=args):
+                self.turns.clear()
+                out = self.send(*args)
+                self.assertEqual(len(self.turns), 1)
+                self.assertTrue(out['ok'])
+                self.assertFalse(out['completed_successfully'])
+                self.assertEqual(out['error_class'], 'rate_limit_429')
+                self.assertEqual(out['result']['error'], 'HTTP 429: retry later')
+                if args == ('--max-resumes', '2'):
+                    self.assertEqual(out['resume_count'], 0)
+                    self.assertFalse(out['resume_exhausted'])
+                else:
+                    self.assertNotIn('resume_count', out)
 
     def test_replacement_daemon_is_not_prompted(self):
         self.responses = ['max_tokens']
@@ -216,10 +265,14 @@ class AutoResumeTest(unittest.TestCase):
             self.cli('run', 'sol', '--name', 'task', '--cwd', '.', '--prompt', 'original',
                      '--close', '--max-resumes', '2')
         details = err.exception.details
+        self.assertEqual([step.args[0] for step in self.cli_call.call_args_list],
+                         ['start', *(['status', 'send', 'wait'] * 2), 'close'])
         self.assertEqual(details['stop_reasons'], self.responses)
         self.assertEqual(details['resumed_turn_ids'], ['T2'])
+        self.assertEqual(details['result']['text'], 'part1part2')
         self.assertEqual(details['error_class'], 'context_blocked')
         self.assertEqual(details['cleanup_error_class'], 'timeout')
+        self.assertEqual(details['cleanup_error'], 'cleanup timed out')
         self.assertFalse(details['completed_successfully'])
 
     def test_wait_timeout_never_retries(self):

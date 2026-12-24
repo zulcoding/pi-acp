@@ -252,9 +252,19 @@ def send(name, prompt, file, wait, timeout, role=None, instance=None, max_resume
             raise
         segments.append(out["result"])
 
-    exhausted = can_resume(out["result"])
     result = dict(out["result"], text="".join(row.get("text", "") for row in segments))
-    return dict(out, **resume_summary(segments), result=result, resume_exhausted=exhausted)
+    trace = resume_summary(segments)
+    # A terminal row can be retrieved even when the turn failed. Keep legacy
+    # retrieval semantics for the initial turn, but surface continuation failures.
+    stop, error, error_class = result.get("stopReason"), result.get("error"), result.get("error_class")
+    blocked = stop in ("context_blocked", "lane_blocked")
+    if len(segments) > 1 and (error or error_class not in (None, "none") or blocked):
+        if error_class in (None, "none"):
+            error_class = stop if blocked else "adapter_error"
+        raise CallError(str(error or stop or "continuation failed"), error_class=error_class,
+                        name=name, turn_id=out["turn_id"], result=result, **trace,
+                        resume_exhausted=False, completed_successfully=False)
+    return dict(out, **trace, result=result, resume_exhausted=can_resume(result))
 
 
 def cleanup_diagnostics(cleanup):

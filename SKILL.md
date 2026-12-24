@@ -65,7 +65,12 @@ Rules:
   `stop_reasons` and the separate `segments` (including reported context
   occupancy, not billing; `billed_cost` is `null`). `result.text` joins
   segment text without a separator. Check `completed_successfully` from
-  the final segment; `resume_exhausted` means it is still incomplete.
+  the final segment; clean incomplete stops exit 0 with
+  `completed_successfully: false`, including `resume_exhausted` at the cap.
+- Failed or blocked continuations exit 1 with JSON diagnostics and the
+  trace on stderr. If the failed row was retrieved, `result` includes the
+  accumulated text. First-turn retrieval behavior is unchanged even if
+  the row reports an error; a zero or omitted limit adds no resume trace.
 - One writer per session; one subagent per task, disjoint cwd/worktree per parallel lane.
 - A sent brief is not a result: verify the returned turn against the
   actual diff/tests/CI before reporting done.
