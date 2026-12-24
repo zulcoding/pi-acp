@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -152,8 +153,9 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return json.loads(proc.stdout)
 
-    def start(self, *args):
-        return self.call('start', 'fake', '--name', 'task', '--cwd', str(self.root), '--timeout', '10', *args)
+    def start(self, *args, check=True):
+        return self.call('start', 'fake', '--name', 'task', '--cwd', str(self.root), '--timeout', '10', *args,
+                         check=check)
 
     def send(self, prompt, wait=False):
         return self.call('send', 'task', '--prompt', prompt, *(['--wait'] if wait else []))
@@ -187,9 +189,63 @@ class SessionTests(unittest.TestCase):
         state_text = (self.path / 'state.json').read_text()
         self.assertNotIn('third', state_text)
         self.assertNotIn('mock-secret', state_text)
-        self.assertEqual(self.path.stat().st_mode & 0o777, 0o700)
+        self.assertIn(stat.S_IMODE(self.path.stat().st_mode), (0o700, 0o2700))
         for p in self.path.iterdir():
-            self.assertEqual(p.stat().st_mode & 0o777, 0o600, p)
+            self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o600, p)
+
+    def test_default_session_dirs_inherit_setgid(self):
+        self.env.pop('ACP_SESSION_DIR')
+        self.env['HOME'] = str(self.root)
+        parent = self.root / '.local' / 'state' / 'pi-acp'
+        parent.mkdir(parents=True)
+        parent.chmod(0o2700)
+        if stat.S_IMODE(parent.stat().st_mode) != 0o2700:
+            self.skipTest('temporary filesystem does not retain setgid on the parent directory')
+        # Establish what mkdir inherits here independently of the session CLI.
+        probe = parent / 'probe'
+        probe.mkdir(mode=0o700)
+        inherited_mode = stat.S_IMODE(probe.stat().st_mode)
+        self.assertIn(inherited_mode, (0o700, 0o2700))
+        probe.rmdir()
+        self.path = parent / 'sessions' / 'task'
+        self.assertFalse(self.path.parent.exists())
+        self.assertEqual(self.start()['sessionId'], 'fake-session')
+        for path in (self.path.parent, self.path):
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), inherited_mode, path)
+        self.assertEqual(self.call('close', 'task')['lifecycle'], 'closed')
+
+    def test_existing_setgid_session_dirs(self):
+        # Use an override and set both modes explicitly, even on systems without inheritance.
+        self.env['HOME'] = str(self.root)
+        self.env['ACP_SESSION_DIR'] = str(self.root / 'override')
+        self.path = self.root / 'override' / 'task'
+        directories = (self.path.parent, self.path)
+        for path in directories:
+            path.mkdir(mode=0o700)
+            path.chmod(0o2700)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o2700, path)
+        original = [path.stat() for path in directories]
+
+        start = self.start()
+        self.assertEqual(self.send('before', True)['text'], '1:before')
+        status = self.call('status', 'task')
+        self.assertEqual(status['sessionId'], start['sessionId'])
+        self.assertEqual(status['turns_completed'], 1)
+        self.assertEqual([row['name'] for row in self.call('list')], ['task'])
+        for path in self.path.iterdir():
+            self.assertEqual(stat.S_IMODE(path.lstat().st_mode), 0o600, path)
+        self.assertEqual(self.call('close', 'task')['lifecycle'], 'closed')
+        resumed = self.call('resume', 'task')
+        self.assertEqual(resumed['sessionId'], start['sessionId'])
+        self.assertNotEqual(resumed['daemon_instance'], start['daemon_instance'])
+        self.assertEqual(self.send('after', True)['text'], '2:after')
+        self.assertEqual(self.call('close', 'task')['lifecycle'], 'closed')
+        self.assertFalse((self.root / '.local').exists())
+        for path, before in zip(directories, original):
+            after = path.stat()
+            self.assertEqual(stat.S_IMODE(after.st_mode), 0o2700, path)
+            self.assertEqual((after.st_ino, after.st_uid, after.st_gid),
+                             (before.st_ino, before.st_uid, before.st_gid), path)
 
     def test_permission_and_events(self):
         self.start()
@@ -338,6 +394,84 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(row['stopReason'], 'interrupted')
         self.assertTrue(row['error'])
 
+    def assert_untrusted(self, path, run, *args):
+        before = path.lstat()
+        proc = run(*args, check=False)
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        self.assertIn(f'untrusted session path: {path} (', proc.stderr)
+        after = path.lstat()
+        self.assertEqual((after.st_ino, after.st_mode, after.st_ctime_ns),
+                         (before.st_ino, before.st_mode, before.st_ctime_ns), path)
+
+    def test_untrusted_directory_modes(self):
+        root = self.path.parent
+        root.mkdir(mode=0o700)
+        self.path.mkdir(mode=0o700)
+        state = self.path / 'state.json'
+        state.write_text('{"status": "closed"}')
+        for path in (root, self.path):
+            old_mode = stat.S_IMODE(path.stat().st_mode)
+            try:
+                for mode in (0o750, 0o2750, 0o777, 0o1700, 0o4700):
+                    with self.subTest(path=path, mode=oct(mode)):
+                        path.chmod(mode)
+                        self.assertEqual(stat.S_IMODE(path.stat().st_mode), mode)
+                        self.assert_untrusted(path, self.start)
+                        self.assert_untrusted(path, self.call, 'status', 'task')
+                        self.assert_untrusted(path, self.call, 'list')
+                        self.assertEqual(list(self.path.iterdir()), [state])
+                        self.assertEqual(state.read_text(), '{"status": "closed"}')
+            finally:
+                path.chmod(old_mode)
+
+    def test_wrong_directory_owner(self):
+        self.path.parent.mkdir(mode=0o700)
+        self.path.mkdir(mode=0o700)
+        for path in (self.path.parent, self.path):
+            with self.subTest(path=path):
+                before = path.lstat()
+                # Mock a setgid directory with the wrong owner without requiring chown.
+                other_owner = Mock(st_mode=stat.S_IFDIR | 0o2700, st_uid=os.getuid() + 1)
+                lstat = Path.lstat
+                with patch.object(Path, 'lstat', autospec=True,
+                                  side_effect=lambda p: other_owner if p == path else lstat(p)):
+                    with self.assertRaisesRegex(ValueError, 'untrusted session path'):
+                        acp_session.validate_session(self.path)
+                self.assertEqual(path.lstat(), before)
+
+    def test_untrusted_directory_types(self):
+        root = self.path.parent
+        target = self.root / 'target'
+        target.mkdir(mode=0o700)
+        state = target / 'state.json'
+        state.write_text('{"status": "closed"}')
+        before = target.stat()
+        for path in (root, self.path):
+            with self.subTest(path=path):
+                path.symlink_to(target, target_is_directory=True)
+                self.assert_untrusted(path, self.start)
+                self.assert_untrusted(path, self.call, 'status', 'task')
+                if path == root:
+                    self.assert_untrusted(path, self.call, 'list')
+                else:
+                    self.assertEqual(self.call('list'), [])
+                self.assertEqual(path.readlink(), target)
+                path.unlink()
+                path.write_text('not a directory')
+                path.chmod(0o700)
+                # mkdir can reject a regular file before the validator runs.
+                proc = self.start(check=False)
+                self.assertEqual(proc.returncode, 1, proc.stdout)
+                self.assert_untrusted(path, self.call, 'status', 'task')
+                if path == root:
+                    self.assert_untrusted(path, self.call, 'list')
+                self.assertEqual(path.read_text(), 'not a directory')
+                path.unlink()
+                path.mkdir(mode=0o700)
+        self.assertEqual(list(target.iterdir()), [state])
+        self.assertEqual(state.read_text(), '{"status": "closed"}')
+        self.assertEqual(target.stat().st_ctime_ns, before.st_ctime_ns)
+
     def test_untrusted_paths(self):
         self.start()
         link = self.path.parent / 'link'
@@ -345,18 +479,33 @@ class SessionTests(unittest.TestCase):
         for args in [('status',), ('send', '--prompt', 'never sent'), ('events',),
                      ('wait', '--turn', '2'), ('cancel',), ('close',)]:
             with self.subTest(args=args):
-                proc = self.call(args[0], 'link', *args[1:], check=False)
-                self.assertEqual(proc.returncode, 1)
-                self.assertIn('untrusted session path', proc.stderr)
-        for path, mode, args in [(self.path.parent, 0o755, ('status', 'task')),
-                                 (self.path, 0o755, ('events', 'task')),
-                                 (self.path / 'control.sock', 0o666, ('cancel', 'task'))]:
-            old_mode = path.stat().st_mode & 0o777
-            try:
-                path.chmod(mode)
-                self.assertIn('untrusted session path', self.call(*args, check=False).stderr)
-            finally:
-                path.chmod(old_mode)
+                self.assert_untrusted(link, self.call, args[0], 'link', *args[1:])
+        self.assertFalse((self.root / 'count').exists())
+        endpoint = self.path / 'control.sock'
+        try:
+            for mode in (0o666, 0o2600):
+                with self.subTest(mode=oct(mode)):
+                    endpoint.chmod(mode)
+                    self.assertEqual(stat.S_IMODE(endpoint.stat().st_mode), mode)
+                    self.assert_untrusted(endpoint, self.call, 'cancel', 'task')
+        finally:
+            endpoint.chmod(0o600)
+
+    def test_session_file_symlink_is_not_followed(self):
+        self.path.parent.mkdir(mode=0o700)
+        self.path.mkdir(mode=0o700)
+        target = self.root / 'target'
+        target.write_text('leave this file alone')
+        target.chmod(0o640)
+        before = target.stat()
+        link = self.path / 'daemon.log'
+        link.symlink_to(target)
+        proc = self.start(check=False)
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        self.assertEqual(link.readlink(), target)
+        self.assertEqual(target.stat(), before)
+        self.assertEqual(target.read_text(), 'leave this file alone')
+        self.assertEqual(list(self.path.iterdir()), [link])
 
     @unittest.skipUnless(Path('/proc/self/stat').is_file(), 'requires Linux procfs')
     def test_close_cleans_adapter_descendant(self):
