@@ -25,6 +25,12 @@ ROLES = {
 }
 DEFAULT_WAIT = 1800
 PROCESS_GRACE = 120
+MAX_RESUMES = 3
+CONTINUE_PROMPT = (
+    "The previous turn stopped at the output limit. Continue the task from where it stopped. "
+    "Do not repeat completed tool actions or side effects. Verify the current state before any "
+    "mutating action. If the task is already complete, say so briefly instead of redoing work."
+)
 SCHEMA_VERSION = 1  # wrapper output; also used when the daemon predates versioning
 
 
@@ -183,7 +189,7 @@ def wait_for_turn(name, turn_id, timeout):
         raise
 
 
-def send(name, prompt, file, wait, timeout, role=None, instance=None):
+def send_once(name, prompt, file, wait, timeout, role, instance):
     info = verify_lane(call("status", name), role, instance)
     args = ["send", name, "--lane-instance", info["lane_instance"]]
     args += ["--file", file] if file is not None else ["--prompt", prompt]
@@ -202,16 +208,55 @@ def send(name, prompt, file, wait, timeout, role=None, instance=None):
             "completed_successfully": result.get("completed_successfully") if wait else None}
 
 
+def resume_summary(segments, unobserved_turn_id=None):
+    resumed_turn_ids = [row["turn_id"] for row in segments[1:]]
+    stop_reasons = [row.get("stopReason") for row in segments]
+    if unobserved_turn_id is not None:
+        resumed_turn_ids.append(unobserved_turn_id)
+        stop_reasons.append(None)  # Accepted, but wait failed; no stop reason known.
+    return dict(resume_count=len(resumed_turn_ids), stop_reasons=stop_reasons,
+                resumed_turn_ids=resumed_turn_ids, segments=segments)
+
+
+def can_resume(result):
+    return (result.get("stopReason") == "max_tokens" and result.get("error_class") in (None, "none")
+            and not result.get("error"))
+
+
+def send(name, prompt, file, wait, timeout, role=None, instance=None, max_resumes=0):
+    out = send_once(name, prompt, file, wait, timeout, role, instance)
+    if not max_resumes:
+        return out
+
+    # Pin to the original daemon even for a standalone send with no --role.
+    role, instance = out["session"]["role"], out["session"]["lane_instance"]
+    segments = [out["result"]]
+    for _ in range(max_resumes):
+        if not can_resume(out["result"]):
+            break
+        try:
+            out = send_once(name, CONTINUE_PROMPT, None, True, timeout, role, instance)
+        except CallError as exc:
+            exc.details.update(resume_summary(segments, exc.details.get("turn_id")),
+                               resume_exhausted=False, completed_successfully=False)
+            raise
+        segments.append(out["result"])
+
+    exhausted = can_resume(out["result"])
+    result = dict(out["result"], text="".join(row.get("text", "") for row in segments))
+    return dict(out, **resume_summary(segments), result=result, resume_exhausted=exhausted)
+
+
 def cleanup_diagnostics(cleanup):
     return dict(cleanup_error=cleanup.details.get("cleanup_error") or str(cleanup),
                 cleanup_error_class=cleanup.details.get("cleanup_error_class") or cleanup.details["error_class"])
 
 
-def run(role, name, cwd, permission, prompt, file, timeout, close):
+def run(role, name, cwd, permission, prompt, file, timeout, close, max_resumes=0):
     spawned = spawn(role, name, cwd, permission, timeout)
     out = None
     try:
-        out = send(name, prompt, file, True, timeout, role, spawned["lane_instance"])
+        out = send(name, prompt, file, True, timeout, role, spawned["lane_instance"], max_resumes)
         out["spawned"] = spawned
     finally:
         if close:
@@ -222,11 +267,16 @@ def run(role, name, cwd, permission, prompt, file, timeout, close):
                 diagnostics = cleanup_diagnostics(cleanup)
                 if primary is None:
                     result = out["result"]
+                    trace = {}
+                    if max_resumes:
+                        trace = resume_summary(out["segments"])
+                        trace.update(resume_exhausted=out["resume_exhausted"],
+                                     completed_successfully=out["completed_successfully"])
                     if result.get("error_class") not in (None, "none"):
                         raise CallError(result.get("error") or result.get("stopReason") or "turn failed",
                                         error_class=result["error_class"], name=name, result=result,
-                                        turn_id=out["turn_id"], **diagnostics) from None
-                    cleanup.details.update(name=name, result=result, **diagnostics)
+                                        turn_id=out["turn_id"], **trace, **diagnostics) from None
+                    cleanup.details.update(name=name, result=result, **trace, **diagnostics)
                     raise
                 if isinstance(primary, CallError):
                     primary.details.update(diagnostics)
@@ -241,6 +291,13 @@ def positive(value):
     if seconds < 1:
         raise argparse.ArgumentTypeError("timeout must be positive")
     return seconds
+
+
+def resume_limit(value):
+    limit = int(value)
+    if not 0 <= limit <= MAX_RESUMES:
+        raise argparse.ArgumentTypeError(f"max resumes must be between 0 and {MAX_RESUMES}")
+    return limit
 
 
 def main():
@@ -262,6 +319,8 @@ def main():
     p.add_argument("--wait", action="store_true")
     p.add_argument("--timeout", type=positive, help="prompt timeout; also the wait limit with --wait (default wait 1800s)")
     p.add_argument("--role", choices=ROLES, help="require the session to match this role")
+    p.add_argument("--max-resumes", type=resume_limit, metavar="N",
+                   help="continue after max_tokens, up to N times (0..3, default 0; requires --wait)")
 
     p = sub.add_parser("wait", help="retrieve a previously queued turn without sending a prompt")
     p.add_argument("name")
@@ -278,6 +337,8 @@ def main():
     p.add_argument("--permission", choices=("deny", "allow", "ask"), default="deny")
     p.add_argument("--timeout", type=positive, default=DEFAULT_WAIT)
     p.add_argument("--close", action="store_true", help="close the session even if send or wait fails")
+    p.add_argument("--max-resumes", type=resume_limit, metavar="N",
+                   help="continue after max_tokens, up to N times (0..3, default 0)")
 
     for cmd in ("status", "close", "cancel"):
         p = sub.add_parser(cmd)
@@ -289,13 +350,15 @@ def main():
     if a.cmd == "spawn":
         out = spawn(a.role, a.name, a.cwd, a.permission, a.timeout)
     elif a.cmd == "send":
-        out = send(a.name, a.prompt, a.file, a.wait, a.timeout, a.role)
+        if a.max_resumes is not None and not a.wait:
+            parser.error("send --max-resumes requires --wait")
+        out = send(a.name, a.prompt, a.file, a.wait, a.timeout, a.role, max_resumes=a.max_resumes or 0)
     elif a.cmd == "wait":
         result = wait_for_turn(a.name, a.turn, a.timeout)
         out = {"ok": True, "turn_id": a.turn, "result": result,
                "completed_successfully": result.get("completed_successfully")}
     elif a.cmd == "run":
-        out = run(a.role, a.name, a.cwd, a.permission, a.prompt, a.file, a.timeout, a.close)
+        out = run(a.role, a.name, a.cwd, a.permission, a.prompt, a.file, a.timeout, a.close, a.max_resumes or 0)
     elif a.cmd == "status":
         state = call("status", a.name)
         out = {"ok": True, **compact(state), "pending_permissions": state.get("pending_permissions", [])}

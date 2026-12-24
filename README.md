@@ -81,6 +81,38 @@ python3 acp_session.py send s1 --prompt "hello" --wait
 python3 acp.py run pi --cwd /path/to/repo --model myprovider/some-model --prompt "hello"   # single turn, no daemon
 ```
 
+### Opt-in continuation after `max_tokens`
+
+```bash
+python3 pi_subagent.py send myproj-sol-1 --prompt "<delta only>" --wait --max-resumes 2
+```
+
+`--max-resumes N` accepts 0–3 additional turns. It works with `run` (which
+always waits) or `send --wait`, and defaults to 0. Use only with one writer
+per session. After a clean `max_tokens` stop, the wrapper sends a short
+continuation prompt to the same verified daemon, telling the model to check
+state and not repeat completed actions. The daemon still enforces its context
+cap. No other stop is retried: timeouts and failures can leave side effects
+uncertain; cancellation, refusal, lane/context blocks and `max_turn_requests`
+are not output truncation. The prompt is not a guarantee against repeats.
+
+This is a new ACP turn, not Anthropic Resumable Messages or a provider
+resumption token. Each turn has its own timeout. Prior output re-enters the
+model context and is billed as input under the provider's pricing/cache
+policy, so continuation is off by default.
+
+With a positive limit, JSON adds `resume_count`, `resumed_turn_ids`,
+`stop_reasons`, `segments` and `resume_exhausted`. `segments` contains the
+original result rows, including any reported context occupancy before/after
+(`usage`); `billed_cost` stays `null`. `result.text` concatenates segment text
+in order without a separator. `turn_id`, the other `result` fields (including
+`usage`), and `completed_successfully` describe the final segment. If the
+limit is reached and the final stop is still `max_tokens`, the turn remains
+incomplete and `resume_exhausted` is `true`. A continuation send/wait failure
+still exits nonzero with diagnostics and the observed trace on stderr. If a
+continuation was accepted but its wait failed, the trace includes its ID and
+a `null` stop reason, but no result row for it.
+
 ## Safety properties
 
 - **Fail-closed lanes.** Spawn and every send re-verify role, agent, exact
@@ -91,7 +123,8 @@ python3 acp.py run pi --cwd /path/to/repo --model myprovider/some-model --prompt
   refuses `--permission allow`, which auto-approves eligible requests.
   `deny` (the default) automatically denies requests. `ask` lets a
   monitor approve or deny requests with single-use tokens (timeout denies),
-  so it can authorize writes and is not read-only.
+  so it can authorize writes and is not read-only. Use `--token=<token>`
+  with `acp_session.py permission` so a leading `-` is parsed as part of the token.
 - **Permission modes are not a sandbox.** `deny`, `ask`, and `allow` only
   govern ACP `session/request_permission` requests the adapter sends.
   Pi and the adapter run as your user; actions the adapter never asks about
