@@ -225,12 +225,11 @@ def resume_result(segments):
 def resume_diagnostics(segments, unobserved_turn_id=None, *, include_result=False, result=None):
     diagnostics = resume_summary(segments, unobserved_turn_id)
     diagnostics["segments"] = redact_secrets(segments)
-    original = resume_result(segments)["text"]
-    joined = redact_diagnostic(original)
+    joined = redact_diagnostic(resume_result(segments)["text"])
     per_segment = resume_result(diagnostics["segments"])["text"]
     if joined != per_segment:
-        # Redaction depends on the boundary; even a segment with no label
-        # of its own might contain part of the credential.
+        # The two views can miss different credentials. Expose neither.
+        joined = "[redacted]"
         for row in diagnostics["segments"]:
             row["text"] = "[redacted]"
         # The joined scrub may catch a different (ordinary) secret while
@@ -265,8 +264,9 @@ def send(name, prompt, file, wait, timeout, role=None, instance=None, max_resume
         info = verify_lane(state, role, instance)
         capabilities = state.get("daemon_capabilities")
         if not isinstance(capabilities, dict) or capabilities.get("cancel_intent_tracking") is not True:
-            raise CallError("session daemon predates cancel-intent tracking; restart the session "
-                            "(close + spawn) before using --max-resumes", error_class="lane_blocked", session=info)
+            raise CallError("session daemon predates cancel-intent tracking; before using --max-resumes, "
+                            "close it, then use acp_session.py resume <name> if the adapter supports loadSession; "
+                            "otherwise spawn with a fresh name", error_class="lane_blocked", session=info)
         # Re-check the same daemon in send_once; it may have been replaced
         # since this read-only capability check.
         role, instance = info["role"], info["lane_instance"]

@@ -53,10 +53,12 @@ Rules:
 - Lane context caps at 272k tokens; on `context_blocked`, start a fresh
   session with a compacted brief instead of forcing the send.
 - `run` and `send --wait` accept `--max-resumes N` (0–3, default 0).
-  A positive limit requires a current daemon with cancel-intent tracking;
-  close and respawn older sessions first. Only a clean `max_tokens` stop
-  triggers a new delta prompt in the same session. It tells the model to
-  verify state and not repeat completed
+  A positive limit requires a current daemon with cancel-intent tracking.
+  Close an older daemon first, then use `acp_session.py resume <name>` with
+  the updated code if the adapter supports `loadSession`; otherwise use
+  `pi_subagent.py spawn` with a fresh name (`close` keeps the saved state).
+  Only a clean `max_tokens` stop triggers a new delta prompt in the same
+  session. It tells the model to verify state and not repeat completed
   actions. Lane and context checks still apply. Timeout can leave side
   effects uncertain; cancellation, refusal, failures, context/lane blocks
   and `max_turn_requests` never trigger a continuation. A recorded

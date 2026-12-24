@@ -570,16 +570,16 @@ class SchemaIntegrationTests(unittest.TestCase):
 
     def test_wrapper_continuation_429_exits_one_with_redacted_trace_and_closes(self):
         message = 'HTTP 429: provider busy'
-        first = 'Authorization: Bearer '
-        partial = 'fixture-failed-chunk'
+        api_secret, split_secret = 'fixture-api-secret', 'fixture-split'
+        texts = ['prefix', f'api_key={api_secret}\nAuthorization: Bearer ', split_secret]
         source = harness.FAKE.replace("        ignore_cancel = prompt == 'ignore-cancel'", f"""
-        if prompt == 'original':
-            update('usage_update', used=1000, size=272000)
-            finish('max_tokens', {first!r})
-            continue
-        if prompt == {wrapper.CONTINUE_PROMPT!r}:
-            update('agent_message_chunk', content=dict(type='text', text={partial!r}))
-            send(id=rid, error=dict(code=429, message={message!r}))
+        if prompt in ('original', {wrapper.CONTINUE_PROMPT!r}):
+            update('agent_message_chunk', content=dict(type='text', text={texts!r}[count - 1]))
+            if count < 3:
+                update('usage_update', used=1000, size=272000)
+                send(id=rid, result=dict(stopReason='max_tokens'))
+            else:
+                send(id=rid, error=dict(code=429, message={message!r}))
             pending = None
             continue
         ignore_cancel = prompt == 'ignore-cancel'""")
@@ -594,13 +594,14 @@ class SchemaIntegrationTests(unittest.TestCase):
         self.assertFalse(out['ok'])
         self.assertEqual((out['error_class'], out['error']), ('rate_limit_429', message))
         self.assertEqual(out['name'], 'task')
-        self.assertEqual(out['resume_count'], 1)
-        self.assertEqual(out['stop_reasons'], ['max_tokens', 'error'])
-        self.assertEqual(out['resumed_turn_ids'], [out['turn_id']])
-        self.assertEqual(out['turn_id'], out['segments'][1]['turn_id'])
-        self.assertNotIn('fixture-failed-chunk', proc.stderr)
-        self.assertEqual([row['text'] for row in out['segments']], ['[redacted]'] * 2)
-        self.assertEqual(out['result'], dict(out['segments'][1], text='[redacted]'))
+        self.assertEqual(out['resume_count'], 2)
+        self.assertEqual(out['stop_reasons'], ['max_tokens', 'max_tokens', 'error'])
+        self.assertEqual(out['resumed_turn_ids'], [row['turn_id'] for row in out['segments'][1:]])
+        self.assertEqual(out['turn_id'], out['segments'][-1]['turn_id'])
+        for secret in (api_secret, split_secret):
+            self.assertNotIn(secret, proc.stderr)
+        self.assertEqual([row['text'] for row in out['segments']], ['[redacted]'] * 3)
+        self.assertEqual(out['result'], dict(out['segments'][-1], text='[redacted]'))
         self.assertFalse(out['resume_exhausted'])
         self.assertFalse(out['completed_successfully'])
         self.assertTrue(self.call('status', 'task')['adapter_cleanup_confirmed'])

@@ -89,9 +89,11 @@ python3 pi_subagent.py send myproj-sol-1 --prompt "<delta only>" --wait --max-re
 
 `--max-resumes N` accepts 0–3 additional turns. It works with `run` (which
 always waits) or `send --wait`, and defaults to 0. A positive limit requires
-a daemon that advertises `daemon_capabilities.cancel_intent_tracking`.
-Close and respawn older sessions before using a positive limit; the default
-and `0` still work with older daemons. Use only with one writer per session.
+a running daemon that advertises `daemon_capabilities.cancel_intent_tracking`.
+To upgrade an older daemon, close it, then use `acp_session.py resume <name>`
+with the updated code if the adapter supports `loadSession`. Otherwise,
+use `pi_subagent.py spawn` with a fresh name (`close` keeps the saved state).
+The default and `0` still work with older daemons. Use only with one writer per session.
 After a clean `max_tokens` stop, the wrapper sends a short
 continuation prompt to the same verified daemon, telling the model to check
 state and not repeat completed actions. The daemon still enforces its context

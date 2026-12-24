@@ -335,9 +335,9 @@ class AutoResumeTest(unittest.TestCase):
                 self.assertEqual(last['text'], 'Authorization: Bearer fixture-last')
 
     def test_failed_continuation_redacts_split_credentials_in_both_views(self):
-        for left, right, joined in (
-            ('Authorization: Bearer ', 'fixture-bearer-suffix', 'Authorization: [redacted]'),
-            ('token=fixture-', 'secret-suffix', 'token=[redacted]'),
+        for left, right in (
+            ('Authorization: Bearer ', 'fixture-bearer-suffix'),
+            ('token=fixture-', 'secret-suffix'),
         ):
             with self.subTest(left=left):
                 self.turns.clear()
