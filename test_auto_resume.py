@@ -135,6 +135,43 @@ class AutoResumeTest(unittest.TestCase):
             self.assertEqual(err.exception.code, 2)
         self.cli_call.assert_not_called()
 
+    def test_direct_send_rejects_invalid_resume_options_before_side_effects(self):
+        cases = [(False, 1, 'requires --wait')]
+        cases += [(True, limit, 'between 0 and 3') for limit in (4, -1)]
+        cases += [(True, limit, 'must be an integer') for limit in (True, 1.5, '2')]
+        with patch.object(wrapper, 'send_once') as send_once:
+            for wait, limit, message in cases:
+                with self.subTest(wait=wait, limit=limit):
+                    with self.assertRaisesRegex(ValueError, message):
+                        wrapper.send('task', 'original', None, wait, 10, max_resumes=limit)
+                    send_once.assert_not_called()
+                    self.cli_call.assert_not_called()
+
+    def test_direct_run_rejects_invalid_resume_limits_before_side_effects(self):
+        with patch.object(wrapper, 'spawn') as spawn, patch.object(wrapper, 'send_once') as send_once:
+            for limit in (4, -1, True, 1.5, '2'):
+                with self.subTest(limit=limit):
+                    with self.assertRaises(ValueError):
+                        wrapper.run('sol', 'task', '.', 'deny', 'original', None, 10, True, max_resumes=limit)
+                    spawn.assert_not_called()
+                    send_once.assert_not_called()
+                    self.cli_call.assert_not_called()
+
+    def test_direct_send_allows_explicit_zero_without_wait(self):
+        out = wrapper.send('task', 'original', None, False, 10, max_resumes=0)
+        self.assertEqual([step.args[0] for step in self.cli_call.call_args_list], ['status', 'send'])
+        self.assertEqual(out['turn_id'], 'T1')
+        self.assertIsNone(out['completed_successfully'])
+        self.assertNotIn('resume_count', out)
+
+    def test_direct_run_allows_three_resumes(self):
+        self.responses = ['max_tokens'] * 4
+        out = wrapper.run('sol', 'task', '.', 'deny', 'original', None, 10, True, max_resumes=3)
+        self.assertEqual([step.args[0] for step in self.cli_call.call_args_list],
+                         ['start', *(['status', 'send', 'wait'] * 4), 'close'])
+        self.assertEqual(out['resume_count'], 3)
+        self.assertTrue(out['resume_exhausted'])
+
     def test_context_block_on_resume_keeps_prior_text_and_stops(self):
         self.responses = ['max_tokens', 'context_blocked']
         out = self.send('--max-resumes', '3')

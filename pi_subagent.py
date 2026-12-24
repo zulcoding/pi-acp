@@ -223,7 +223,17 @@ def can_resume(result):
             and not result.get("error"))
 
 
+def validate_resume_options(max_resumes, *, wait=True):
+    if isinstance(max_resumes, bool) or not isinstance(max_resumes, int):
+        raise ValueError("max resumes must be an integer")
+    if not 0 <= max_resumes <= MAX_RESUMES:
+        raise ValueError(f"max resumes must be between 0 and {MAX_RESUMES}")
+    if max_resumes and wait is not True:
+        raise ValueError("send --max-resumes requires --wait")
+
+
 def send(name, prompt, file, wait, timeout, role=None, instance=None, max_resumes=0):
+    validate_resume_options(max_resumes, wait=wait)
     out = send_once(name, prompt, file, wait, timeout, role, instance)
     if not max_resumes:
         return out
@@ -253,6 +263,7 @@ def cleanup_diagnostics(cleanup):
 
 
 def run(role, name, cwd, permission, prompt, file, timeout, close, max_resumes=0):
+    validate_resume_options(max_resumes)
     spawned = spawn(role, name, cwd, permission, timeout)
     out = None
     try:
@@ -295,8 +306,10 @@ def positive(value):
 
 def resume_limit(value):
     limit = int(value)
-    if not 0 <= limit <= MAX_RESUMES:
-        raise argparse.ArgumentTypeError(f"max resumes must be between 0 and {MAX_RESUMES}")
+    try:
+        validate_resume_options(limit)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
     return limit
 
 
