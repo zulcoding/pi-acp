@@ -98,7 +98,14 @@ python3 acp.py run pi --cwd /path/to/repo --model myprovider/some-model --prompt
   credential-bearing headers are redacted before anything is written to
   event logs or diagnostics; adapter stderr is discarded rather than
   surfaced raw. Session state lives in `~/.local/state/pi-acp/sessions`
-  (override `ACP_SESSION_DIR`) with owner-only permissions.
+  (override `ACP_SESSION_DIR`). The root and each named session directory
+  must be owned by the current user, not be symlinks, and have mode `0700`
+  or `02700` (setgid, but still no group or other access). If a directory is
+  rejected, check the reported path's type, owner and mode before changing
+  anything. For a real directory you own, remove any group/other permissions
+  and unwanted special bits manually, or point `ACP_SESSION_DIR` at a new
+  private location. The tool never changes permissions on existing session
+  directories.
 - **Honest accounting.** ACP `usage_update` is context occupancy, not
   in/out/cache token splits; those fields are reported as `null`, never
   estimated.

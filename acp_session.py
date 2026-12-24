@@ -53,15 +53,21 @@ def session_dir(name=None):
     return root / name
 
 
-def validate_private(path, kind, mode):
+def validate_private(path, kind, *modes):
     info = path.lstat()
-    if not kind(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != mode:
-        raise ValueError(f'untrusted session path: {path} (expected owner-only mode {mode:o})')
+    if not kind(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) not in modes:
+        expected = ' or '.join(f'{mode:o}' for mode in modes)
+        raise ValueError(f'untrusted session path: {path} (expected owner-only mode {expected})')
+
+
+def validate_private_dir(path):
+    # A directory may inherit setgid without granting any group access.
+    validate_private(path, stat.S_ISDIR, 0o700, 0o2700)
 
 
 def validate_session(path):
-    validate_private(path.parent, stat.S_ISDIR, 0o700)
-    validate_private(path, stat.S_ISDIR, 0o700)
+    validate_private_dir(path.parent)
+    validate_private_dir(path)
 
 
 def private_file(path, mode):
@@ -976,7 +982,7 @@ def serve(listener, session):
 
 def launch(path, opts, timeout, resume=False):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    validate_private(path.parent, stat.S_ISDIR, 0o700)
+    validate_private_dir(path.parent)
     path.mkdir(mode=0o700, exist_ok=True)
     validate_session(path)
     # Use the dedicated readiness pipe for the startup result, never argv or logs for env overrides.
@@ -1217,7 +1223,7 @@ def dispatch(a):
     if a.cmd == 'list':
         root = session_dir()
         try:
-            validate_private(root, stat.S_ISDIR, 0o700)
+            validate_private_dir(root)
         except FileNotFoundError:
             result = []
         else:
