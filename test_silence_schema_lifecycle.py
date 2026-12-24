@@ -315,6 +315,7 @@ class SchemaIntegrationTests(unittest.TestCase):
         self.assertEqual((start['lifecycle'], start['status'], start['schema_version']), ('ready', 'idle', 1))
         idle = self.call('status', 'task')
         self.assertEqual((idle['lifecycle'], idle['error_class']), ('idle', 'none'))
+        self.assertIs(idle['daemon_capabilities']['cancel_intent_tracking'], True)
         self.assertIsInstance(idle['last_activity_at'], (int, float))
         queued = self.send('long')
         self.assertEqual((queued['status'], queued['schema_version']), ('queued', 1))
@@ -569,8 +570,8 @@ class SchemaIntegrationTests(unittest.TestCase):
 
     def test_wrapper_continuation_429_exits_one_with_redacted_trace_and_closes(self):
         message = 'HTTP 429: provider busy'
-        first = 'api_key=fixture-first-chunk\n'
-        partial = 'Authorization: Bearer fixture-failed-chunk'
+        first = 'Authorization: Bearer '
+        partial = 'fixture-failed-chunk'
         source = harness.FAKE.replace("        ignore_cancel = prompt == 'ignore-cancel'", f"""
         if prompt == 'original':
             update('usage_update', used=1000, size=272000)
@@ -597,11 +598,9 @@ class SchemaIntegrationTests(unittest.TestCase):
         self.assertEqual(out['stop_reasons'], ['max_tokens', 'error'])
         self.assertEqual(out['resumed_turn_ids'], [out['turn_id']])
         self.assertEqual(out['turn_id'], out['segments'][1]['turn_id'])
-        self.assertNotIn('fixture-first-chunk', proc.stderr)
         self.assertNotIn('fixture-failed-chunk', proc.stderr)
-        texts = ['1:api_key=[redacted]\n', 'Authorization: [redacted]']
-        self.assertEqual([row['text'] for row in out['segments']], texts)
-        self.assertEqual(out['result'], dict(out['segments'][1], text=''.join(texts)))
+        self.assertEqual([row['text'] for row in out['segments']], ['[redacted]'] * 2)
+        self.assertEqual(out['result'], dict(out['segments'][1], text='1:Authorization: [redacted]'))
         self.assertFalse(out['resume_exhausted'])
         self.assertFalse(out['completed_successfully'])
         self.assertTrue(self.call('status', 'task')['adapter_cleanup_confirmed'])

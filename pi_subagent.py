@@ -225,11 +225,21 @@ def resume_result(segments):
 def resume_diagnostics(segments, unobserved_turn_id=None, *, include_result=False, result=None):
     diagnostics = resume_summary(segments, unobserved_turn_id)
     diagnostics["segments"] = redact_secrets(segments)
+    original = resume_result(segments)["text"]
+    joined = redact_diagnostic(original)
+    per_segment = resume_result(diagnostics["segments"])["text"]
+    if joined != per_segment:
+        # Redaction depends on the boundary; even a segment with no label
+        # of its own might contain part of the credential.
+        for row in diagnostics["segments"]:
+            row["text"] = "[redacted]"
+        # A label can also be recognizable only at the start of a segment.
+        # If the joined scrub missed it, don't expose the original join.
+        if joined == original:
+            joined = redact_diagnostic(per_segment)
     if include_result:
-        # Scrub each row before joining: adjacent text can hide a credential
-        # label at the start of a segment. Scrub the joined copy too.
-        result = resume_result(diagnostics["segments"])
-    if result is not None:
+        diagnostics["result"] = dict(diagnostics["segments"][-1], text=joined)
+    elif result is not None:
         diagnostics["result"] = redact_secrets(result)
     return diagnostics
 
@@ -250,6 +260,16 @@ def validate_resume_options(max_resumes, *, wait=True):
 
 def send(name, prompt, file, wait, timeout, role=None, instance=None, max_resumes=0):
     validate_resume_options(max_resumes, wait=wait)
+    if max_resumes:
+        state = call("status", name)
+        info = verify_lane(state, role, instance)
+        capabilities = state.get("daemon_capabilities")
+        if not isinstance(capabilities, dict) or capabilities.get("cancel_intent_tracking") is not True:
+            raise CallError("session daemon predates cancel-intent tracking; restart the session "
+                            "(close + spawn) before using --max-resumes", error_class="lane_blocked", session=info)
+        # Re-check the same daemon in send_once; it may have been replaced
+        # since this read-only capability check.
+        role, instance = info["role"], info["lane_instance"]
     out = send_once(name, prompt, file, wait, timeout, role, instance)
     if not max_resumes:
         return out

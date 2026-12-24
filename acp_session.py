@@ -441,7 +441,8 @@ class Session:
             phase = 'closing'
         activity = getattr(self.client, 'last_activity', None)
         return dict(self.state, lifecycle=phase, _turn_clock=self.turn_clock,
-                    _activity_clock=activity if isinstance(activity, tuple) else None)
+                    _activity_clock=activity if isinstance(activity, tuple) else None,
+                    daemon_capabilities=dict(cancel_intent_tracking=True))
 
     def save(self):
         self.state.update(queue_length=len(self.queue), current_turn_id=self.current, updated_ts=time.time())

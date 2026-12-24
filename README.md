@@ -88,8 +88,11 @@ python3 pi_subagent.py send myproj-sol-1 --prompt "<delta only>" --wait --max-re
 ```
 
 `--max-resumes N` accepts 0–3 additional turns. It works with `run` (which
-always waits) or `send --wait`, and defaults to 0. Use only with one writer
-per session. After a clean `max_tokens` stop, the wrapper sends a short
+always waits) or `send --wait`, and defaults to 0. A positive limit requires
+a daemon that advertises `daemon_capabilities.cancel_intent_tracking`.
+Close and respawn older sessions before using a positive limit; the default
+and `0` still work with older daemons. Use only with one writer per session.
+After a clean `max_tokens` stop, the wrapper sends a short
 continuation prompt to the same verified daemon, telling the model to check
 state and not repeat completed actions. The daemon still enforces its context
 cap. No other stop is retried: timeouts and failures can leave side effects
@@ -118,7 +121,9 @@ A failed continuation (an error message, a non-`none` error class, or a
 `context_blocked` or `lane_blocked` stop) exits 1 with JSON diagnostics and
 the trace on stderr. Its `result` is the failed row with the accumulated
 text. Error diagnostics redact recognized credentials in copied segment and
-result rows; normal result output preserves the original text. A
+result rows. If redaction depends on segment boundaries (for example, a
+credential spans two segments), all diagnostic segment text is replaced
+with `[redacted]`. Normal result output preserves the original text. A
 continuation send/wait failure also exits 1; if the turn was
 accepted but its wait failed, the trace includes its ID and a `null` stop
 reason, but no row for it. First-turn result retrieval is unchanged: a
