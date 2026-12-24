@@ -445,7 +445,7 @@ class Session:
                    _activity_clock=activity if isinstance(activity, tuple) else None)
         # Advertise code running in this daemon, never in a resumable checkpoint.
         if live:
-            out['daemon_capabilities'] = dict(cancel_intent_tracking=True)
+            out['daemon_capabilities'] = dict(cancel_intent_tracking_runtime=True)
         else:
             out.pop('daemon_capabilities', None)
         return out

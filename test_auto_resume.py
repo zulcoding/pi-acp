@@ -14,7 +14,7 @@ class AutoResumeTest(unittest.TestCase):
         self.state = dict(name='task', status='idle', agent='pi', role='sol', permission='deny',
                           daemon_instance='daemon', model_effective=preset['model'], model_verified=True,
                           model_audit=dict(model_verified=True, thought_level_verified=True),
-                          daemon_capabilities=dict(cancel_intent_tracking=True),
+                          daemon_capabilities=dict(cancel_intent_tracking_runtime=True),
                           lane=dict(role='sol', instance='daemon', verified=True,
                                     model=preset['model'], thought=preset['thought']))
         self.responses = []
@@ -171,15 +171,16 @@ class AutoResumeTest(unittest.TestCase):
                     send_once.assert_not_called()
                     self.cli_call.assert_not_called()
 
-    def test_positive_limit_requires_daemon_cancel_intent_tracking(self):
-        for capabilities in ({}, {'daemon_capabilities': dict(cancel_intent_tracking=False)},
-                             {'daemon_capabilities': dict(cancel_intent_tracking=1)}):
+    def test_positive_limit_requires_runtime_cancel_intent_tracking(self):
+        for capabilities in ({}, {'daemon_capabilities': dict(cancel_intent_tracking=True)},
+                             {'daemon_capabilities': dict(cancel_intent_tracking_runtime=False)},
+                             {'daemon_capabilities': dict(cancel_intent_tracking_runtime=1)}):
             with self.subTest(capabilities=capabilities):
                 self.cli_call.reset_mock()
                 self.state.pop('daemon_capabilities', None)
                 self.state.update(capabilities)
                 with patch.object(wrapper, 'send_once') as send_once:
-                    with self.assertRaisesRegex(wrapper.CallError, 'predates cancel-intent tracking') as raised:
+                    with self.assertRaisesRegex(wrapper.CallError, 'runtime cancel-intent tracking') as raised:
                         self.send('--max-resumes', '2')
                     send_once.assert_not_called()
                 self.assertEqual(raised.exception.details['error_class'], 'lane_blocked')

@@ -53,7 +53,8 @@ Rules:
 - Lane context caps at 272k tokens; on `context_blocked`, start a fresh
   session with a compacted brief instead of forcing the send.
 - `run` and `send --wait` accept `--max-resumes N` (0–3, default 0).
-  A positive limit requires a current daemon with cancel-intent tracking.
+  A positive limit requires `daemon_capabilities.cancel_intent_tracking_runtime: true`
+  in live daemon status. The legacy `cancel_intent_tracking` flag is not accepted.
   Close an older daemon first, then use `acp_session.py resume <name>` with
   the updated code if the adapter supports `loadSession`; otherwise use
   `pi_subagent.py spawn` with a fresh name (`close` keeps the saved state).

@@ -295,7 +295,7 @@ class SessionTests(unittest.TestCase):
                          '--role', 'sol', '--model', 'gpt-6.2-sol', '--thought-level', 'high')
 
     def test_cancel_intent_capability_is_live_only_across_resume(self):
-        capability = {'cancel_intent_tracking': True}
+        capability = {'cancel_intent_tracking_runtime': True}
         running = self.start_sol()
         self.assertEqual(running['daemon_capabilities'], capability)
         self.assertEqual(self.call('status', 'task')['daemon_capabilities'], capability)
@@ -308,15 +308,17 @@ class SessionTests(unittest.TestCase):
         saved = self.rows('state.json')[0]
         self.assertNotIn('daemon_capabilities', saved)
 
-        # A pre-tracking daemon copies saved state into its live status and
-        # supplies a fresh instance and lane but no runtime capability.
-        legacy = dict(saved, status='idle', daemon_instance='legacy',
+        # Simulate an intermediate build's checkpoint, then a rollback daemon
+        # echoing that saved flag in live status without tracking cancel intent.
+        acp_session.atomic_state(self.path, dict(saved, daemon_capabilities={'cancel_intent_tracking': True}))
+        legacy = dict(self.rows('state.json')[0], status='idle', daemon_instance='legacy',
                       lane=dict(running['lane'], instance='legacy'))
         with patch.object(pi_subagent, 'call', return_value=legacy) as call:
-            with self.assertRaisesRegex(pi_subagent.CallError, 'predates cancel-intent tracking') as raised:
+            with self.assertRaisesRegex(pi_subagent.CallError, 'runtime cancel-intent tracking') as raised:
                 pi_subagent.send('task', 'not sent', None, True, 10, max_resumes=1)
             call.assert_called_once_with('status', 'task')
         self.assertEqual(raised.exception.details['error_class'], 'lane_blocked')
+        self.assertEqual((self.root / 'count').read_text(), '1')
         self.assertIn('acp_session.py resume <name>', str(raised.exception))
         self.assertIn('spawn with a fresh name', str(raised.exception))
 
@@ -328,6 +330,7 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(resumed['sessionId'], running['sessionId'])
         self.assertEqual(resumed['daemon_capabilities'], capability)
         self.assertEqual(self.call('status', 'task')['daemon_capabilities'], capability)
+        self.assertNotIn('daemon_capabilities', self.rows('state.json')[0])
         proc = subprocess.run([sys.executable, str(CLI.with_name('pi_subagent.py')), 'send', 'task',
                                '--prompt', 'max-tokens', '--wait', '--timeout', '10', '--max-resumes', '1'],
                               env=self.env, capture_output=True, text=True, timeout=15)

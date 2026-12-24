@@ -315,7 +315,7 @@ class SchemaIntegrationTests(unittest.TestCase):
         self.assertEqual((start['lifecycle'], start['status'], start['schema_version']), ('ready', 'idle', 1))
         idle = self.call('status', 'task')
         self.assertEqual((idle['lifecycle'], idle['error_class']), ('idle', 'none'))
-        self.assertIs(idle['daemon_capabilities']['cancel_intent_tracking'], True)
+        self.assertIs(idle['daemon_capabilities']['cancel_intent_tracking_runtime'], True)
         self.assertIsInstance(idle['last_activity_at'], (int, float))
         queued = self.send('long')
         self.assertEqual((queued['status'], queued['schema_version']), ('queued', 1))

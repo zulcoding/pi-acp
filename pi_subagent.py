@@ -270,8 +270,10 @@ def send(name, prompt, file, wait, timeout, role=None, instance=None, max_resume
         state = call("status", name)
         info = verify_lane(state, role, instance)
         capabilities = state.get("daemon_capabilities")
-        if not isinstance(capabilities, dict) or capabilities.get("cancel_intent_tracking") is not True:
-            raise CallError("session daemon predates cancel-intent tracking; before using --max-resumes, "
+        # Older daemons can echo cancel_intent_tracking from a checkpoint.
+        if not isinstance(capabilities, dict) or capabilities.get("cancel_intent_tracking_runtime") is not True:
+            raise CallError("session daemon does not advertise runtime cancel-intent tracking; "
+                            "before using --max-resumes, "
                             "close it, then use acp_session.py resume <name> if the adapter supports loadSession; "
                             "otherwise spawn with a fresh name", error_class="lane_blocked", session=info)
         # Re-check the same daemon in send_once; it may have been replaced

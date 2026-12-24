@@ -89,7 +89,9 @@ python3 pi_subagent.py send myproj-sol-1 --prompt "<delta only>" --wait --max-re
 
 `--max-resumes N` accepts 0–3 additional turns. It works with `run` (which
 always waits) or `send --wait`, and defaults to 0. A positive limit requires
-a running daemon that advertises `daemon_capabilities.cancel_intent_tracking`.
+a running daemon that advertises `daemon_capabilities.cancel_intent_tracking_runtime: true`
+explicitly in live status. The legacy `cancel_intent_tracking` flag is not
+accepted because an older daemon can echo it from a checkpoint.
 To upgrade an older daemon, close it, then use `acp_session.py resume <name>`
 with the updated code if the adapter supports `loadSession`. Otherwise,
 use `pi_subagent.py spawn` with a fresh name (`close` keeps the saved state).
