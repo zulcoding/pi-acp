@@ -864,7 +864,18 @@ class ACPClient:
                 until = time.monotonic() + grace
                 while time.monotonic() < until:
                     try:
-                        if os.waitid(os.P_PID, self.proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+                        if hasattr(os, 'waitid'):
+                            # Peek without reaping: the zombie leader
+                            # keeps the process group addressable for
+                            # the SIGKILL sweep below.
+                            exited = os.waitid(os.P_PID, self.proc.pid,
+                                               os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                        else:
+                            # macOS has no os.waitid. poll() reaps the
+                            # leader; killpg still reaches any group
+                            # members that remain.
+                            exited = self.proc.poll() is not None
+                        if exited:
                             break
                     except ChildProcessError:
                         break

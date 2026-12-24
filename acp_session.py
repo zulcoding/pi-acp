@@ -53,6 +53,24 @@ def session_dir(name=None):
     return root / name
 
 
+def control_socket_path(path):
+    """AF_UNIX sun_path is ~104 bytes on macOS, 108 on Linux. Session
+    dirs under long temp/home paths (macOS /var/folders/...) overflow
+    it and the daemon cannot bind. Fall back to a deterministic short
+    socket in /tmp; clients validate owner+0600 before
+    connecting, and the sticky temp dir prevents other users from
+    unlinking or replacing it."""
+    sock = path / 'control.sock'
+    if len(str(sock).encode()) <= 100:
+        return sock
+    digest = hashlib.sha256(str(path).encode()).hexdigest()[:20]
+    # Always /tmp, never tempfile.gettempdir(): TMPDIR differs between
+    # the daemon launch and later CLI processes (e.g. /tmp vs macOS
+    # /var/folders/.../T), and every process must resolve the same
+    # endpoint from session identity alone.
+    return Path('/tmp') / f'pi-acp-{os.getuid()}-{digest}.sock'
+
+
 def validate_private(path, kind, *modes):
     info = path.lstat()
     if not kind(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) not in modes:
@@ -801,7 +819,7 @@ def daemon(name, resume, ready_fd):
         except BlockingIOError:
             dump_line(ready, versioned(dict(error='session already has a daemon')))
             return 1
-        sock_path = path / 'control.sock'
+        sock_path = control_socket_path(path)
         client = listener = session = None
         phase = 'could not read session state'
         ready_sent = False
@@ -1037,10 +1055,11 @@ def launch(path, opts, timeout, resume=False):
 
 def control(path, **req):
     validate_session(path)
-    validate_private(path / 'control.sock', stat.S_ISSOCK, 0o600)
+    sock_path = control_socket_path(path)
+    validate_private(sock_path, stat.S_ISSOCK, 0o600)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
         conn.settimeout(NATIVE_STEER_TIMEOUT + 8 if req.get('mode') == 'native' else 8)
-        conn.connect(str(path / 'control.sock'))
+        conn.connect(str(sock_path))
         conn.sendall((json.dumps(req) + '\n').encode())
         with conn.makefile('rb') as stream:
             result = json.loads(stream.readline())
@@ -1216,7 +1235,7 @@ def close_session(path, expected_instance):
     result = snapshot()
     if result['lifecycle'] in done:
         return result
-    endpoint = path / 'control.sock'
+    endpoint = control_socket_path(path)
     if result['lifecycle'] not in ('closing', 'error'):
         try:
             control(path, action='close', lane_instance=expected_instance)

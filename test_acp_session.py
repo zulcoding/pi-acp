@@ -175,6 +175,22 @@ class SessionTests(unittest.TestCase):
             time.sleep(0.05)
         self.fail('condition timed out')
 
+    def test_long_session_dir_uses_short_control_socket(self):
+        # macOS sun_path ~104 bytes: a session dir under a long temp
+        # path must still bind (deterministic short socket fallback).
+        deep = self.root / ('d' * 60) / ('e' * 60)
+        deep.mkdir(parents=True)
+        self.env['ACP_SESSION_DIR'] = str(deep / 'sessions')
+        self.path = deep / 'sessions' / 'task'
+        self.assertGreater(len(str(self.path / 'control.sock').encode()), 100)
+        self.env['TMPDIR'] = '/tmp'
+        self.start('--model', 'good')
+        # A later CLI process with a different TMPDIR must resolve the
+        # same fallback endpoint from session identity alone.
+        self.env['TMPDIR'] = str(self.root / 'elsewhere-tmp')
+        self.assertEqual(self.send('hi', True)['text'], '1:hi')
+        self.assertEqual(self.call('close', 'task')['lifecycle'], 'closed')
+
     def test_fifo_and_same_session(self):
         start = self.start('--model', 'good', '--env', 'SECRET=mock-secret')
         first = self.send('first')
