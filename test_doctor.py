@@ -171,6 +171,16 @@ class DoctorTests(unittest.TestCase):
             self.assertEqual(self.run_doctor(expected_exit=1)['session_dir']['status'], 'fail')
         self.assertFalse(self.session_root.parent.exists())
 
+    def test_unqualified_default_models_warn_but_exit_zero(self):
+        cli.ROLES['sol']['model'] = 'gpt-6.2-sol'
+        cli.ROLES['astra']['model'] = 'gpt-6.3-astra'
+        lanes = self.run_doctor(expected_exit=0)['lane_config']
+        self.assertEqual(lanes['status'], 'warn')
+        self.assertIn('PI_ACP_SOL_MODEL', lanes['detail'])
+        self.assertIn('PI_ACP_ASTRA_MODEL', lanes['detail'])
+        self.assertIn('provider/model', lanes['remediation'])
+        self.assertNotIn('gpt-6.2-sol', lanes['detail'])
+
     def test_invalid_thought_and_empty_model_fail(self):
         cli.ROLES['sol']['model'] = ' '
         cli.ROLES['astra']['thought'] = 'not-a-thought-level'

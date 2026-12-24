@@ -66,8 +66,11 @@ Doctor checks Python, Node.js, Pi, the adapter registry and executable, the
 repo-local adapter version, session directory permissions, and lane settings.
 It checks PATH, then the repo's `node_modules/.bin`, for a bare adapter name;
 commands with `/` are checked as paths. If the adapter is found only in the
-repo, follow the PATH remediation before spawning. Doctor doesn't install,
-start a session, or test provider credentials. It prints JSON and exits 1 if
+repo, follow the PATH remediation before spawning. A lane model without a
+`provider/` prefix warns: set `PI_ACP_*_MODEL` to a provider/model ID you
+configured in Pi. Doctor doesn't install, start a session, or verify that
+Pi exposes the model/thought or that provider credentials work — spawn
+verifies model/thought fail-closed before any prompt. It prints JSON and exits 1 if
 any check fails, or 0 if none fail (warnings are allowed).
 
 Example (other checks omitted):
@@ -77,7 +80,7 @@ Example (other checks omitted):
   "ok": false,
   "checks": [
     {"name": "node", "status": "pass", "detail": "Node.js major version 22 meets the minimum (22)."},
-    {"name": "pi", "status": "fail", "detail": "Pi is not on PATH.", "remediation": "Run npm install -g @earendil-works/pi-coding-agent."}
+    {"name": "pi", "status": "fail", "detail": "Pi is not on PATH.", "remediation": "Run npm install -g @earendil-works/pi-coding-agent, or install it locally (npm install --no-save @earendil-works/pi-coding-agent) and add node_modules/.bin to PATH."}
   ]
 }
 ```

@@ -495,16 +495,29 @@ DOCTOR_THOUGHTS = ('minimal', 'low', 'medium', 'high', 'xhigh', 'max')
 
 
 def doctor_lanes():
-    problems = []
+    problems, unqualified = [], []
     for role, config in ROLES.items():
         prefix = f'PI_ACP_{role.upper()}'
-        if not config['model'].strip():
+        model = config['model'].strip()
+        if not model:
             problems.append(f'{prefix}_MODEL must be non-empty.')
+        elif '/' not in model:
+            # Pi model IDs are provider/model; a bare default almost
+            # certainly has no provider configured behind it yet.
+            unqualified.append(f'{prefix}_MODEL')
         if config['thought'] not in DOCTOR_THOUGHTS:
             problems.append(f'{prefix}_THOUGHT must be one of: {", ".join(DOCTOR_THOUGHTS)}.')
     if problems:
         return doctor_check('lane_config', 'fail', ' '.join(problems), 'Correct the listed lane settings.')
-    return doctor_check('lane_config', 'pass', 'Both lanes have a model and a recognized thought level.')
+    if unqualified:
+        return doctor_check(
+            'lane_config', 'warn',
+            f"{', '.join(unqualified)} not provider-qualified (expected provider/model); "
+            'doctor does not verify that Pi exposes the model/thought or that provider credentials work.',
+            'Configure your provider in Pi, then set each PI_ACP_*_MODEL to its provider/model ID.')
+    return doctor_check('lane_config', 'pass',
+                        'Both lanes have a provider-qualified model and a recognized thought level; '
+                        'model exposure and provider credentials are verified at spawn, not by doctor.')
 
 
 def doctor():
@@ -516,7 +529,10 @@ def doctor():
         doctor_check('python', 'fail', 'Python is older than 3.10.', 'Install and run with Python 3.10 or newer.'),
         doctor_node(),
         doctor_check('pi', 'pass', 'Pi is on PATH.') if shutil.which('pi') else
-        doctor_check('pi', 'fail', 'Pi is not on PATH.', 'Run npm install -g @earendil-works/pi-coding-agent.'),
+        doctor_check('pi', 'fail', 'Pi is not on PATH.',
+                     'Run npm install -g @earendil-works/pi-coding-agent, or install it locally '
+                     '(npm install --no-save @earendil-works/pi-coding-agent) and add '
+                     'node_modules/.bin to PATH.'),
         registry,
         adapter_check,
         doctor_adapter_version(repo, adapter),
