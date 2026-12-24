@@ -267,6 +267,9 @@ class SilenceTests(unittest.TestCase):
                 self.assertFalse(retry['cancel_sent'])
                 self.assertNotIn('cancel_send_error', retry)
                 self.assertEqual(retry['error_class'], 'none')
+                session.finish('active', 'max_tokens')
+                row = json.loads(session.transcript.getvalue().splitlines()[-1])
+                self.assertIs(row['cancel_requested'], True)
 
     def test_cancel_cli_signals_failure_but_restart_keeps_accepted_id(self):
         failure = dict(cancel_sent=False, cancel_send_error='pipe closed', cancel_send_error_class='adapter_error',
@@ -537,15 +540,44 @@ class SchemaIntegrationTests(unittest.TestCase):
             for value in (*CREDENTIAL_MARKERS, 'fixture-A', 'theme=dark', 'fixture-C'):
                 self.assertNotIn(value, output)
 
-    def test_wrapper_continuation_429_exits_one_and_closes(self):
+    def test_wrapper_does_not_resume_max_tokens_after_cancel_request(self):
+        source = harness.FAKE.replace("prompt not in ('long',", "prompt not in ('cancel-race', 'long',")
+        source = source.replace("            finish('cancelled')",
+                                "            finish('max_tokens' if prompt == 'cancel-race' else 'cancelled')")
+        (self.root / 'fake.py').write_text(source)
+        args = [sys.executable, str(WRAPPER), 'run', 'sol', '--name', 'task', '--cwd', str(self.root),
+                '--prompt', 'cancel-race', '--timeout', '10', '--max-resumes', '2']
+        with subprocess.Popen(args, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+            self.until(lambda: (self.root / 'count').exists())
+            active = self.call('status', 'task')['current_turn_id']
+            self.assertTrue(active)
+            cancel = self.call('cancel', 'task', '--turn', active)
+            self.assertTrue(cancel['cancel_sent'])
+            stdout, stderr = proc.communicate(timeout=15)
+        self.assertEqual(proc.returncode, 0, stderr)
+        out = json.loads(stdout)
+        self.assertTrue(out['ok'])
+        self.assertEqual(out['turn_id'], active)
+        self.assertEqual(out['stop_reasons'], ['max_tokens'])
+        self.assertIs(out['result']['cancel_requested'], True)
+        self.assertFalse(out['completed_successfully'])
+        self.assertFalse(out['resume_exhausted'])
+        self.assertEqual(out['resume_count'], 0)
+        self.assertEqual(out['resumed_turn_ids'], [])
+        self.assertEqual((self.root / 'count').read_text(), '1')
+        self.assertEqual(self.call('wait', 'task', '--turn', active), out['segments'][0])
+
+    def test_wrapper_continuation_429_exits_one_with_redacted_trace_and_closes(self):
         message = 'HTTP 429: provider busy'
+        first = 'api_key=fixture-first-chunk\n'
+        partial = 'Authorization: Bearer fixture-failed-chunk'
         source = harness.FAKE.replace("        ignore_cancel = prompt == 'ignore-cancel'", f"""
         if prompt == 'original':
             update('usage_update', used=1000, size=272000)
-            finish('max_tokens', 'first')
+            finish('max_tokens', {first!r})
             continue
         if prompt == {wrapper.CONTINUE_PROMPT!r}:
-            update('agent_message_chunk', content=dict(type='text', text='partial2'))
+            update('agent_message_chunk', content=dict(type='text', text={partial!r}))
             send(id=rid, error=dict(code=429, message={message!r}))
             pending = None
             continue
@@ -565,8 +597,11 @@ class SchemaIntegrationTests(unittest.TestCase):
         self.assertEqual(out['stop_reasons'], ['max_tokens', 'error'])
         self.assertEqual(out['resumed_turn_ids'], [out['turn_id']])
         self.assertEqual(out['turn_id'], out['segments'][1]['turn_id'])
-        self.assertEqual([row['text'] for row in out['segments']], ['1:first', 'partial2'])
-        self.assertEqual(out['result'], dict(out['segments'][1], text='1:firstpartial2'))
+        self.assertNotIn('fixture-first-chunk', proc.stderr)
+        self.assertNotIn('fixture-failed-chunk', proc.stderr)
+        texts = ['1:api_key=[redacted]\n', 'Authorization: [redacted]']
+        self.assertEqual([row['text'] for row in out['segments']], texts)
+        self.assertEqual(out['result'], dict(out['segments'][1], text=''.join(texts)))
         self.assertFalse(out['resume_exhausted'])
         self.assertFalse(out['completed_successfully'])
         self.assertTrue(self.call('status', 'task')['adapter_cleanup_confirmed'])

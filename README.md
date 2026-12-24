@@ -94,7 +94,9 @@ continuation prompt to the same verified daemon, telling the model to check
 state and not repeat completed actions. The daemon still enforces its context
 cap. No other stop is retried: timeouts and failures can leave side effects
 uncertain; cancellation, refusal, lane/context blocks and `max_turn_requests`
-are not output truncation. The prompt is not a guarantee against repeats.
+are not output truncation. A recorded cancel request (`cancel_requested: true`
+on the turn's result) prevents auto-resume even if the adapter reports
+`max_tokens`. The prompt is not a guarantee against repeats.
 
 This is a new ACP turn, not Anthropic Resumable Messages or a provider
 resumption token. Each turn has its own timeout. Prior output re-enters the
@@ -115,7 +117,9 @@ refusal, cancellation, or `max_turn_requests`, exit 0 with `ok: true` and
 A failed continuation (an error message, a non-`none` error class, or a
 `context_blocked` or `lane_blocked` stop) exits 1 with JSON diagnostics and
 the trace on stderr. Its `result` is the failed row with the accumulated
-text. A continuation send/wait failure also exits 1; if the turn was
+text. Error diagnostics redact recognized credentials in copied segment and
+result rows; normal result output preserves the original text. A
+continuation send/wait failure also exits 1; if the turn was
 accepted but its wait failed, the trace includes its ID and a `null` stop
 reason, but no row for it. First-turn result retrieval is unchanged: a
 failed first-turn row still returns normally, with or without opt-in.

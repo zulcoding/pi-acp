@@ -388,9 +388,14 @@ class SessionTests(unittest.TestCase):
         self.assertTrue(reply['cancel_sent'])
         self.assertEqual(reply['skipped'], 1)
         self.until(lambda: self.call('status', 'task')['status'] == 'idle')
-        results = {r['turn_id']: r['stopReason'] for r in self.rows('transcript.jsonl') if r['role'] == 'assistant'}
-        self.assertEqual(results, {active: 'cancelled', queued: 'skipped'})
-        self.assertEqual(self.send('again', True)['text'], '2:again')
+        results = {r['turn_id']: r for r in self.rows('transcript.jsonl') if r['role'] == 'assistant'}
+        self.assertEqual({turn: row['stopReason'] for turn, row in results.items()},
+                         {active: 'cancelled', queued: 'skipped'})
+        self.assertIs(results[active]['cancel_requested'], True)
+        self.assertNotIn('cancel_requested', results[queued])
+        again = self.send('again', True)
+        self.assertEqual(again['text'], '2:again')
+        self.assertNotIn('cancel_requested', again)
 
     def test_fail_closed(self):
         proc = self.call('start', 'fake', '--name', 'task', '--cwd', str(self.root), '--model', 'bad', check=False)
@@ -438,6 +443,7 @@ class SessionTests(unittest.TestCase):
         row = json.loads(result.stdout)
         self.assertEqual(row['stopReason'], 'interrupted')
         self.assertTrue(row['error'])
+        self.assertIs(row['cancel_requested'], True)
 
     def assert_untrusted(self, path, run, *args):
         before = path.lstat()

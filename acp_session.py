@@ -359,6 +359,7 @@ class Session:
         self.cv = threading.Condition()
         self.queue = deque()
         self.current = self.turn_clock = None
+        self.cancel_requested_turn = None
         self.cancelled = threading.Event()
         self.closing = False
         self.worker = threading.Thread(target=self.work, daemon=True)
@@ -448,9 +449,14 @@ class Session:
 
     def finish(self, turn_id, stop, text='', error=None, usage=None, error_class=None):
         error_class = error_class or classify_error(error, stop)
-        self.record(versioned(dict(role='assistant', turn_id=turn_id, stopReason=stop, text=text, error=error,
-                                   usage=usage, generation=self.state.get('generation'), error_class=error_class,
-                                   **turn_outcome(stop))))
+        row = dict(role='assistant', turn_id=turn_id, stopReason=stop, text=text, error=error,
+                   usage=usage, generation=self.state.get('generation'), error_class=error_class,
+                   **turn_outcome(stop))
+        if turn_id == self.cancel_requested_turn:
+            row['cancel_requested'] = True
+        self.record(versioned(row))
+        if row.get('cancel_requested'):
+            self.cancel_requested_turn = None
         self.state['last_turn_usage'] = usage
         if usage:
             if usage.get('fresh_this_turn'):
@@ -595,10 +601,14 @@ class Session:
                          generation=self.state.get('generation'), **extra))
 
     def request_cancel(self):
-        if self.current is None:
+        turn_id = self.current
+        if turn_id is None:
             return dict(cancel_sent=False)
+        # The adapter can still return max_tokens despite cancellation. Record
+        # intent before notifying it, independently of whether the send succeeds.
+        self.cancel_requested_turn = turn_id
         try:
-            return dict(cancel_sent=self.client.cancel_current(scope=self.turn_scope(self.current),
+            return dict(cancel_sent=self.client.cancel_current(scope=self.turn_scope(turn_id),
                                                                cancelled=self.cancelled))
         except (OSError, ValueError, RuntimeError) as exc:
             error = diagnostic(exc, 'could not send cancellation')

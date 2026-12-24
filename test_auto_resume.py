@@ -107,6 +107,18 @@ class AutoResumeTest(unittest.TestCase):
                 self.assertEqual(out['resume_count'], 0)
                 self.assertFalse(out['resume_exhausted'])
 
+    def test_cancel_intent_takes_precedence_over_max_tokens(self):
+        row = dict(stopReason='max_tokens', error_class='none', completed_successfully=False,
+                   cancel_requested=True, text='partial')
+        self.assertFalse(wrapper.can_resume(row))
+        self.responses = [row]
+        out = self.send('--max-resumes', '3')
+        self.assertEqual(len(self.turns), 1)
+        self.assertTrue(out['ok'])
+        self.assertEqual(out['resume_count'], 0)
+        self.assertFalse(out['completed_successfully'])
+        self.assertFalse(out['resume_exhausted'])
+
     def test_failure_takes_precedence_over_max_tokens(self):
         self.responses = [dict(stopReason='max_tokens', error_class='timeout', completed_successfully=False)]
         out = self.send('--max-resumes', '3')
@@ -274,6 +286,49 @@ class AutoResumeTest(unittest.TestCase):
         self.assertEqual(details['cleanup_error_class'], 'timeout')
         self.assertEqual(details['cleanup_error'], 'cleanup timed out')
         self.assertFalse(details['completed_successfully'])
+
+    def test_resume_error_redacts_copies_without_mutating_results(self):
+        first = dict(turn_id='T1', stopReason='max_tokens', text='api_key=fixture-first\n')
+        last = dict(turn_id='T2', stopReason='error', error='provider busy',
+                    error_class='rate_limit_429', text='Authorization: Bearer fixture-last')
+        session = dict(role='sol', lane_instance='daemon')
+        initial = dict(turn_id='T1', session=session, result=first, completed_successfully=False)
+        failed = dict(turn_id='T2', session=session, result=last, completed_successfully=False)
+        timeout = wrapper.CallError('wait timed out', turn_id='T2', result=last)
+        for continuation in (failed, timeout):
+            with self.subTest(continuation=type(continuation).__name__):
+                with patch.object(wrapper, 'send_once', side_effect=[initial, continuation]):
+                    with self.assertRaises(wrapper.CallError) as err:
+                        wrapper.send('task', 'original', None, True, 10, max_resumes=2)
+                details = err.exception.details
+                self.assertEqual(details['segments'][0]['text'], 'api_key=[redacted]\n')
+                self.assertTrue(details['result']['text'].endswith('Authorization: [redacted]'))
+                self.assertNotIn('fixture-', json.dumps(details))
+                self.assertEqual(details['resumed_turn_ids'], ['T2'])
+                self.assertEqual(first['text'], 'api_key=fixture-first\n')
+                self.assertEqual(last['text'], 'Authorization: Bearer fixture-last')
+
+    def test_success_preserves_text_but_cleanup_failure_redacts_it(self):
+        text = 'api_key=fixture-success\n'
+        self.responses = ['max_tokens', dict(stopReason='end_turn', text=text, completed_successfully=True)]
+        args = ('sol', 'task', '.', 'deny', 'original', None, 10, True)
+        out = wrapper.run(*args, max_resumes=2)
+        self.assertTrue(out['completed_successfully'])
+        self.assertEqual(out['segments'][1]['text'], text)
+        self.assertEqual(out['result']['text'], 'part1' + text)
+
+        self.turns.clear()
+        cleanup = wrapper.CallError('cleanup timed out', error_class='timeout')
+        with patch.object(wrapper, 'close_spawned', side_effect=cleanup):
+            with self.assertRaises(wrapper.CallError) as err:
+                wrapper.run(*args, max_resumes=2)
+        details = err.exception.details
+        self.assertEqual(details['segments'][1]['text'], 'api_key=[redacted]\n')
+        self.assertEqual(details['result']['text'], 'part1api_key=[redacted]\n')
+        self.assertNotIn('fixture-success', json.dumps(details))
+        self.assertEqual(details['resumed_turn_ids'], ['T2'])
+        self.assertTrue(details['completed_successfully'])
+        self.assertEqual(details['cleanup_error'], 'cleanup timed out')
 
     def test_wait_timeout_never_retries(self):
         for prefix in ([], ['max_tokens']):

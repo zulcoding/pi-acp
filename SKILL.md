@@ -57,7 +57,8 @@ Rules:
   session. It tells the model to verify state and not repeat completed
   actions. Lane and context checks still apply. Timeout can leave side
   effects uncertain; cancellation, refusal, failures, context/lane blocks
-  and `max_turn_requests` never trigger a continuation.
+  and `max_turn_requests` never trigger a continuation. A recorded
+  cancel request blocks auto-resume even if the adapter reports `max_tokens`.
 - Each continuation is a separate turn with its own timeout, not a
   provider resumption token. Prior output re-enters context as billable
   input (subject to provider caching/pricing), so the feature defaults off.
@@ -69,8 +70,10 @@ Rules:
   `completed_successfully: false`, including `resume_exhausted` at the cap.
 - Failed or blocked continuations exit 1 with JSON diagnostics and the
   trace on stderr. If the failed row was retrieved, `result` includes the
-  accumulated text. First-turn retrieval behavior is unchanged even if
-  the row reports an error; a zero or omitted limit adds no resume trace.
+  accumulated text. Error diagnostics redact recognized credentials in
+  copied rows; normal output preserves the original text. First-turn
+  retrieval behavior is unchanged even if the row reports an error; a
+  zero or omitted limit adds no resume trace.
 - One writer per session; one subagent per task, disjoint cwd/worktree per parallel lane.
 - A sent brief is not a result: verify the returned turn against the
   actual diff/tests/CI before reporting done.
