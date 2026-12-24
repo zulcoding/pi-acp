@@ -3,6 +3,8 @@ on:
   push:
     branches: [main]
   pull_request:
+permissions:
+  contents: read
 jobs:
   test:
     runs-on: ${{ matrix.os }}
@@ -12,11 +14,11 @@ jobs:
         os: [ubuntu-latest, macos-latest]
         python-version: ["3.10", "3.12"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ matrix.python-version }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: npm
@@ -24,13 +26,21 @@ jobs:
         run: npm ci --ignore-scripts
       - name: Doctor smoke (adapter must resolve; Pi absent in CI)
         run: |
-          python3 pi_subagent.py doctor > doctor.json || true
-          python3 - <<'PY'
-          import json
+          set +e
+          python3 pi_subagent.py doctor > doctor.json
+          doctor_exit=$?
+          set -e
+          DOCTOR_EXIT=$doctor_exit python3 - <<'PY'
+          import json, os
           checks = {c['name']: c for c in json.load(open('doctor.json'))['checks']}
           assert checks['adapter']['status'] in ('pass', 'warn'), checks['adapter']
           assert checks['adapter_version']['status'] == 'pass', checks['adapter_version']
           assert checks['node']['status'] == 'pass', checks['node']
+          # Pi is normally absent in CI; that is the only tolerated failure.
+          # The exit code must match the checks exactly (never masked).
+          failing = sorted(name for name, c in checks.items() if c['status'] == 'fail')
+          assert set(failing) <= {'pi'}, checks
+          assert int(os.environ['DOCTOR_EXIT']) == (1 if failing else 0), os.environ['DOCTOR_EXIT']
           print('doctor smoke ok:', {k: v['status'] for k, v in checks.items()})
           PY
       - name: Offline test suite (fake ACP adapter, no credentials)
