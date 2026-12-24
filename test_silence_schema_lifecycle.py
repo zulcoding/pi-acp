@@ -600,7 +600,7 @@ class SchemaIntegrationTests(unittest.TestCase):
         self.assertEqual(out['turn_id'], out['segments'][1]['turn_id'])
         self.assertNotIn('fixture-failed-chunk', proc.stderr)
         self.assertEqual([row['text'] for row in out['segments']], ['[redacted]'] * 2)
-        self.assertEqual(out['result'], dict(out['segments'][1], text='1:Authorization: [redacted]'))
+        self.assertEqual(out['result'], dict(out['segments'][1], text='[redacted]'))
         self.assertFalse(out['resume_exhausted'])
         self.assertFalse(out['completed_successfully'])
         self.assertTrue(self.call('status', 'task')['adapter_cleanup_confirmed'])
