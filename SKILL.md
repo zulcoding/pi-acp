@@ -21,6 +21,9 @@ Model IDs are provider-specific in Pi (usually `provider/model`); set the
 ```bash
 S=/path/to/pi-acp/pi_subagent.py
 
+# Check local setup before first use or after a spawn failure
+python3 $S doctor
+
 # One-shot; session stays open for delta follow-ups
 python3 $S run sol   --name <project>-sol-<slice> --cwd /path/repo --file brief.md --permission allow
 python3 $S run astra --name <project>-astra-<pr>  --cwd /path/repo --file review-brief.md
@@ -35,6 +38,10 @@ python3 $S close <name>
 
 Rules:
 
+- On spawn failure, use `doctor` to check local prerequisites, adapter
+  resolution, session directory permissions, and lane settings. Read the
+  JSON diagnostics and follow any remediation; it doesn't start a session
+  or verify provider credentials.
 - Verification is fail-closed: model + thought must match the lane pin
   exactly, else nothing is prompted. Never relabel a lane that did not
   verify (e.g. never call `high` "max").

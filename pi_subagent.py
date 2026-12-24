@@ -9,13 +9,22 @@ Verification is fail-closed: on any mismatch no prompt is sent.
 import argparse
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 ACP = Path(__file__).resolve().parent / "acp_session.py"
 sys.path.insert(0, str(ACP.parent))
-from acp import redact_diagnostic, redact_secrets
+# Don't create __pycache__ on a fresh checkout just by running doctor.
+_dont_write_bytecode = sys.dont_write_bytecode
+try:
+    sys.dont_write_bytecode = True
+    from acp import redact_diagnostic, redact_secrets
+    from acp_session import session_dir, validate_private_dir
+finally:
+    sys.dont_write_bytecode = _dont_write_bytecode
 
 ROLES = {
     "sol": dict(model=os.environ.get("PI_ACP_SOL_MODEL", "gpt-6.2-sol"),
@@ -355,6 +364,168 @@ def run(role, name, cwd, permission, prompt, file, timeout, close, max_resumes=0
     return out
 
 
+def doctor_check(name, status, detail, remediation=None):
+    row = dict(name=name, status=status, detail=detail)
+    if remediation:
+        row['remediation'] = remediation
+    return row
+
+
+def doctor_node():
+    install = 'Install Node.js 22 or newer and put node on PATH.'
+    node = shutil.which('node')
+    if not node:
+        return doctor_check('node', 'fail', 'Node.js is not on PATH.', install)
+    try:
+        # Probe only the Node executable; don't forward credentials or loader options.
+        proc = subprocess.run([node, '--version'], stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True, encoding='ascii', errors='replace', timeout=5,
+                              env={'PATH': os.environ.get('PATH', os.defpath)})
+    except subprocess.TimeoutExpired:
+        return doctor_check('node', 'fail', 'node --version timed out.', install)
+    except OSError:
+        return doctor_check('node', 'fail', 'Could not run node --version.', install)
+    if proc.returncode:
+        return doctor_check('node', 'fail', 'node --version exited unsuccessfully.', install)
+    version = re.fullmatch(r'v?([0-9]{1,4})\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?', proc.stdout.strip())
+    if not version:
+        return doctor_check('node', 'warn', 'Could not parse the Node.js version.', install)
+    major = int(version[1])
+    if major < 22:
+        return doctor_check('node', 'fail', f'Node.js major version {major} is below 22.', install)
+    return doctor_check('node', 'pass', f'Node.js major version {major} meets the minimum (22).')
+
+
+def read_doctor_json(path):
+    if not path.is_file():
+        raise ValueError('expected a regular file')
+    return json.loads(path.read_text(encoding='utf-8'))
+
+
+def doctor_registry(repo):
+    try:
+        registry = Path(os.environ.get('ACP_AGENTS_JSON', repo / 'agents.json'))
+        command = read_doctor_json(registry)['agents']['pi']['command']
+        if (not isinstance(command, list) or not command or not command[0]
+                or not all(isinstance(arg, str) and '\x00' not in arg for arg in command)):
+            raise ValueError('invalid command')
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return doctor_check('agents_registry', 'fail', 'Could not load a valid agents.pi.command from the registry.',
+                            'Check agents.json or set ACP_AGENTS_JSON to a registry with a Pi command.'), None
+    return doctor_check('agents_registry', 'pass', 'The registry has a valid agents.pi.command.'), command[0]
+
+
+def doctor_adapter_found(candidate, remediation=None):
+    path = candidate.absolute()
+    detail = str(path)
+    # The executable path is the only registry-derived value we show. Withhold
+    # even that if it embeds a labeled credential or a known secret env value.
+    secret_key = re.compile(r'token|secret|password|passwd|credential|api[_-]?key|authorization|cookie|private', re.I)
+    if redact_diagnostic(detail) != detail or any(
+            secret_key.search(key) and len(value) >= 8 and value in detail
+            for key, value in os.environ.items()):
+        detail = 'Adapter found; path withheld because it contains credential material.'
+    return doctor_check('adapter', 'pass', detail, remediation), path
+
+
+def doctor_adapter(repo, command):
+    if command is None:
+        return doctor_check('adapter', 'fail', 'Cannot resolve an adapter without a valid registry.'), None
+    try:
+        if '/' not in command:
+            on_path = shutil.which(command)
+            if on_path and Path(on_path).is_file():
+                return doctor_adapter_found(Path(on_path))
+            candidate = repo / 'node_modules' / '.bin' / command
+            remediation = "Add this repo's node_modules/.bin to PATH before spawning."
+        else:
+            candidate = Path(command).expanduser()
+            remediation = None
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return doctor_adapter_found(candidate, remediation)
+    except (OSError, RuntimeError, ValueError):
+        pass  # Don't echo potentially sensitive paths in lookup errors.
+    return doctor_check('adapter', 'fail', 'The configured adapter was not found or is not executable.',
+                        'Run npm install in this repo and add node_modules/.bin to PATH, or set the '
+                        'command in the ACP_AGENTS_JSON registry to an executable adapter path.'), None
+
+
+def doctor_adapter_version(repo, adapter):
+    try:
+        pin = read_doctor_json(repo / 'package.json')['dependencies']['pi-acp']
+        installed = read_doctor_json(repo / 'node_modules' / 'pi-acp' / 'package.json')['version']
+        if not all(isinstance(value, str) and value.strip() for value in (pin, installed)):
+            raise ValueError('invalid version metadata')
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        detail = 'Adapter found, but the repo-local pi-acp version could not be verified.' if adapter else (
+            'The repo-local pi-acp version could not be verified.')
+        return doctor_check('adapter_version', 'warn', detail, 'Run npm install in this repo to install the pinned version.')
+    if installed != pin:
+        return doctor_check('adapter_version', 'warn', 'The repo-local pi-acp version differs from the pin.',
+                            'Run npm install in this repo to install the pinned version.')
+    return doctor_check('adapter_version', 'pass', 'The repo-local pi-acp version matches the pin.')
+
+
+def doctor_session_dir():
+    use_private = ('For a real directory you own, use chmod u=rwx,go=,a-st; '
+                   'otherwise choose a private path via ACP_SESSION_DIR.')
+    try:
+        root = session_dir()
+        try:
+            validate_private_dir(root)
+        except FileNotFoundError:
+            # mkdir(parents=True) can create missing ancestor directories on first run.
+            for parent in root.parents:
+                try:
+                    parent.lstat()
+                except FileNotFoundError:
+                    continue
+                if parent.is_dir() and os.access(parent, os.W_OK | os.X_OK):
+                    return doctor_check('session_dir', 'pass', 'Session directory will be created privately on first spawn.')
+                break
+            return doctor_check('session_dir', 'fail', 'Cannot create the session directory under its existing ancestor.',
+                                'Set ACP_SESSION_DIR to a location under a writable, searchable directory.')
+    except (OSError, RuntimeError, ValueError):
+        return doctor_check('session_dir', 'fail', 'Session directory is inaccessible or not a real directory '
+                            'owned by this user with mode 0700 or 02700.', use_private)
+    return doctor_check('session_dir', 'pass', 'Session directory is owner-only (mode 0700 or 02700).')
+
+
+DOCTOR_THOUGHTS = ('minimal', 'low', 'medium', 'high', 'xhigh', 'max')
+
+
+def doctor_lanes():
+    problems = []
+    for role, config in ROLES.items():
+        prefix = f'PI_ACP_{role.upper()}'
+        if not config['model'].strip():
+            problems.append(f'{prefix}_MODEL must be non-empty.')
+        if config['thought'] not in DOCTOR_THOUGHTS:
+            problems.append(f'{prefix}_THOUGHT must be one of: {", ".join(DOCTOR_THOUGHTS)}.')
+    if problems:
+        return doctor_check('lane_config', 'fail', ' '.join(problems), 'Correct the listed lane settings.')
+    return doctor_check('lane_config', 'pass', 'Both lanes have a model and a recognized thought level.')
+
+
+def doctor():
+    repo = ACP.parent
+    registry, command = doctor_registry(repo)
+    adapter_check, adapter = doctor_adapter(repo, command)
+    checks = [
+        doctor_check('python', 'pass', 'Python meets the minimum (3.10).') if sys.version_info >= (3, 10) else
+        doctor_check('python', 'fail', 'Python is older than 3.10.', 'Install and run with Python 3.10 or newer.'),
+        doctor_node(),
+        doctor_check('pi', 'pass', 'Pi is on PATH.') if shutil.which('pi') else
+        doctor_check('pi', 'fail', 'Pi is not on PATH.', 'Run npm install -g @earendil-works/pi-coding-agent.'),
+        registry,
+        adapter_check,
+        doctor_adapter_version(repo, adapter),
+        doctor_session_dir(),
+        doctor_lanes(),
+    ]
+    return dict(ok=all(row['status'] != 'fail' for row in checks), checks=checks)
+
+
 def positive(value):
     seconds = int(value)
     if seconds < 1:
@@ -374,6 +545,8 @@ def resume_limit(value):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("doctor", help="check local setup without starting a session")
 
     p = sub.add_parser("spawn", help="start a Sol/Astra ACP subagent session")
     p.add_argument("role", choices=ROLES)
@@ -418,6 +591,10 @@ def main():
             p.add_argument("--turn", help="cancel only this active turn")
 
     a = parser.parse_args()
+    if a.cmd == "doctor":
+        out = doctor()
+        print(json.dumps(out))
+        return 0 if out['ok'] else 1
     if a.cmd == "spawn":
         out = spawn(a.role, a.name, a.cwd, a.permission, a.timeout)
     elif a.cmd == "send":
@@ -445,7 +622,7 @@ def main():
 
 if __name__ == "__main__":
     try:
-        main()
+        raise SystemExit(main())
     except CallError as exc:
         print(json.dumps(exc.details, ensure_ascii=False), file=sys.stderr)
         raise SystemExit(1) from None

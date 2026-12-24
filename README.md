@@ -15,7 +15,7 @@ follow-ups send only the delta instead of replaying full context.
 
 | File | What it is |
 |---|---|
-| `pi_subagent.py` | Lane wrapper: `run` / `spawn` / `send` / `wait` / `status` / `close` / `cancel` for the pinned `sol` and `astra` lanes. JSON in/out. |
+| `pi_subagent.py` | Setup check (`doctor`) and lane wrapper (`run`, `spawn`, `send`, `wait`, `status`, `close`, `cancel`) for the pinned `sol` and `astra` lanes. JSON output. |
 | `acp_session.py` | Persistent session daemon + CLI (`start`, `send`, `steer`, `status`, `events`, `cancel`, `close`, `resume`, `wait`, `permission`, `list`). Unix only. |
 | `acp.py` | One-turn ACP client over NDJSON; also the shared protocol/redaction layer. |
 | `agents.json` | Adapter registry (command + env per agent). Override with `ACP_AGENTS_JSON`. |
@@ -55,6 +55,32 @@ a different effective model or thought level than the lane pins, spawn/send
 fails closed and no prompt is delivered.
 
 ## Usage
+
+Before the first run (or after a spawn failure), check local setup:
+
+```bash
+python3 pi_subagent.py doctor
+```
+
+Doctor checks Python, Node.js, Pi, the adapter registry and executable, the
+repo-local adapter version, session directory permissions, and lane settings.
+It checks PATH, then the repo's `node_modules/.bin`, for a bare adapter name;
+commands with `/` are checked as paths. If the adapter is found only in the
+repo, follow the PATH remediation before spawning. Doctor doesn't install,
+start a session, or test provider credentials. It prints JSON and exits 1 if
+any check fails, or 0 if none fail (warnings are allowed).
+
+Example (other checks omitted):
+
+```json
+{
+  "ok": false,
+  "checks": [
+    {"name": "node", "status": "pass", "detail": "Node.js major version 22 meets the minimum (22)."},
+    {"name": "pi", "status": "fail", "detail": "Pi is not on PATH.", "remediation": "Run npm install -g @earendil-works/pi-coding-agent."}
+  ]
+}
+```
 
 One-shot (session stays open for delta follow-ups):
 
