@@ -5,9 +5,23 @@ on:
   pull_request:
 permissions:
   contents: read
+# Main 353c7c90 CI went red 2026-12-24 not from code: the macOS job was
+# never acquired by a hosted runner (capacity annotation, steps empty,
+# cancelled after ~15 min; rerun of the same head passed 4/4). Superseded
+# PR runs competing for scarce macOS runners make that worse, so cancel
+# stale PR runs; main pushes are never cancelled.
+concurrency:
+  # PR runs share a per-ref group so a new push cancels the stale run;
+  # main pushes get a per-sha group, so they neither cancel nor queue
+  # behind each other.
+  group: ci-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   test:
     runs-on: ${{ matrix.os }}
+    # Normal job duration is ~1-2 min; bound a hung test instead of
+    # burning the 360 min default on a scarce macOS runner.
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
