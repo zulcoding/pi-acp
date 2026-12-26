@@ -187,6 +187,10 @@ MUTATING_TOOL_KINDS = frozenset(('edit', 'delete', 'move', 'execute', 'other'))
 READONLY_TOOL_KINDS = frozenset(('read', 'search', 'fetch', 'think'))
 COALESCE_MAX_CHUNKS = 32
 COALESCE_MAX_BYTES = 8192
+SAME_SESSION_PROOFS = ('prompt_response', 'cancel_ack')
+PROMPT_STOPS = ('end_turn', 'max_tokens', 'max_turn_requests', 'refusal', 'cancelled')
+TURN_UPDATES = frozenset(('agent_message_chunk', 'agent_thought_chunk', 'user_message_chunk',
+                         'tool_call', 'tool_call_update', 'plan', 'usage_update'))
 
 EVENT_MAP = dict(agent_message_chunk='message', agent_thought_chunk='thought',
                  user_message_chunk='user_message', available_commands_update='commands',
@@ -223,9 +227,15 @@ class PromptBlocked(Exception):
         self.stop = stop
 
 
+def structured_rpc_error(error):
+    return (isinstance(error, dict) and type(error.get('code')) is int
+            and isinstance(error.get('message'), str))
+
+
 class AdapterRPCError(RuntimeError):
     def __init__(self, method, error):
         details = error if isinstance(error, dict) else {}
+        self.structured = structured_rpc_error(error)
         self.code = details.get('code')
         self.adapter_message = details.get('message') if details else error
         if not isinstance(self.adapter_message, str) or not self.adapter_message:
@@ -251,6 +261,9 @@ class ACPClient:
         self.session_options_supported = False
         self.pre_session_options = None
         self.prompt_gate = threading.Lock()
+        self.prompt_request_lock = threading.Lock()  # Serialize prompts, not cancel or steering.
+        self.prompt_frozen = self.prompt_dispatched = False
+        self.terminal_proof = None
         self.next_id, self.event_count = 1, 0
         self.pending, self.counts = {}, {}
         self.text_parts = []
@@ -319,13 +332,33 @@ class ACPClient:
 
     def request(self, method, params, timeout, cancelled=None, *, permission_scope=None,
                 dispatch_check=None, steer_scope=None):
+        if method == 'session/prompt':
+            with self.prompt_request_lock:
+                return self._prompt_request(params, timeout, cancelled, permission_scope, dispatch_check)
+        return self._request(method, params, timeout, steer_scope=steer_scope, dispatch_check=dispatch_check)
+
+    def _prompt_request(self, params, timeout, cancelled, permission_scope, dispatch_check):
+        self.text_parts.clear()
+        self.cancel_ack = None
+        self.terminal_proof = 'not_dispatched'
+        return self._request('session/prompt', params, timeout, cancelled,
+                             permission_scope=permission_scope, dispatch_check=dispatch_check)
+
+    def _request(self, method, params, timeout, cancelled=None, *, permission_scope=None,
+                 dispatch_check=None, steer_scope=None):
         deadline = time.monotonic() + self.remaining(timeout)
         prompt = method == 'session/prompt'
+        dispatch_at = None
         with self.lock:
             if self.reader_closed:
+                if prompt:
+                    self.terminal_proof = 'transport_closed'
                 raise RuntimeError('adapter transport closed')
+            if prompt and self.prompt_frozen:
+                self.terminal_proof = 'uncertain'
+                raise RuntimeError('adapter unavailable for prompt: prior termination unconfirmed')
             rid, self.next_id = self.next_id, self.next_id + 1
-            slot = [threading.Event(), None, None]
+            slot = [threading.Event(), None, None, None]  # event, result, error, prompt proof
             self.pending[rid] = slot
         try:
             message = dict(jsonrpc='2.0', id=rid, method=method, params=params)
@@ -338,6 +371,9 @@ class ACPClient:
                             raise RuntimeError('adapter unavailable for prompt')
                         if dispatch_check is not None:
                             dispatch_check(self.live_config, self.last_usage)
+                        # Once a write is attempted, even a partial write must be treated as dispatched.
+                        dispatch_at = time.monotonic()
+                        self.prompt_dispatched = True
                         self.prompt_slot = slot
                         self.prompt_scope = permission_scope
                         self.prompt_cancelled = cancelled
@@ -354,24 +390,53 @@ class ACPClient:
                     self._send(message, min(deadline, time.monotonic() + 2))
             else:
                 self._send(message, deadline)
-            if not slot[0].wait(max(0, deadline - time.monotonic())):
-                raise TimeoutError(f'{method} timed out')
-        except TimeoutError:
+            silence_limit = 0
             if prompt:
                 try:
+                    silence_limit = max(0, int(os.environ.get('PI_ACP_SILENCE_TIMEOUT') or 0))
+                except ValueError:
+                    silence_limit = 0
+            while not slot[0].is_set():
+                now = time.monotonic()
+                if now >= deadline:
+                    raise TimeoutError(f'{method} timed out')
+                wait_until = deadline
+                if silence_limit:
+                    activity = self.last_activity
+                    silence_epoch = max(dispatch_at, activity[0]) if activity else dispatch_at
+                    silence_deadline = silence_epoch + silence_limit
+                    if now >= silence_deadline:
+                        if activity is not self.last_activity:
+                            continue  # An update raced the deadline check; use the new baseline.
+                        raise TimeoutError(f'{method} silence timeout ({int(now - silence_epoch)}s no adapter activity)')
+                    wait_until = min(deadline, silence_deadline)
+                if slot[0].wait(wait_until - now):
+                    break
+        except TimeoutError:
+            if dispatch_at is not None:
+                try:
                     self.cancel_current()
-                    if slot[0].wait(self.remaining(3)) and isinstance(slot[1], dict):
-                        self.cancel_ack = slot[1].get('stopReason')
                 except (OSError, ValueError):
-                    pass
+                    pass  # Failed cancel writes are not proof; a prompt response still can be.
+                slot[0].wait(self.remaining(3))
             raise
         finally:
             with self.lock:
                 self.pending.pop(rid, None)
-                if prompt and self.prompt_slot is slot:
-                    self._finish_prompt_locked()
+                if prompt:
+                    if self.reader_closed:
+                        self.terminal_proof = 'transport_closed'
+                    elif dispatch_at is not None:
+                        self.terminal_proof = slot[3] or 'uncertain'
+                        if not slot[3]:
+                            # Reject every later prompt on this client, even if a reply arrives now.
+                            self.prompt_frozen = True
+                    if self.prompt_slot is slot:
+                        self._finish_prompt_locked()
         if slot[2] is not None:
             raise AdapterRPCError(method, slot[2])
+        if prompt and not slot[3]:
+            raise RuntimeError('invalid adapter prompt response')
         return slot[1]
 
     def notify(self, method, params):
@@ -403,6 +468,16 @@ class ACPClient:
                         if slot:
                             slot[1:3] = msg.get('result'), msg.get('error')
                             if slot is self.prompt_slot:
+                                result, error = slot[1:3]
+                                stop = result.get('stopReason') if isinstance(result, dict) else None
+                                if stop in PROMPT_STOPS:
+                                    if stop == 'cancelled' and self.cancelling:
+                                        self.cancel_ack = stop
+                                        slot[3] = 'cancel_ack'
+                                    else:
+                                        slot[3] = 'prompt_response'
+                                elif structured_rpc_error(error):
+                                    slot[3] = 'prompt_response'
                                 self._finish_prompt_locked()
                             slot[0].set()
         except Exception:
@@ -495,26 +570,27 @@ class ACPClient:
             update = params['update']
             kind = update['sessionUpdate']
             session_id = params.get('sessionId')
-            if self.session_id is not None and session_id != self.session_id:
-                return
-            if kind == 'agent_message_chunk' and update['content'].get('type') == 'text':
-                text = update['content']['text']
-                if not isinstance(text, str):
-                    raise ValueError('invalid text chunk')
-                self.text_parts.append(text)
-            if kind in ('usage_update', 'config_option_update'):
-                with self.lock:
-                    if self.session_id is not None and session_id != self.session_id:
-                        return
-                    if kind == 'config_option_update':
-                        # Config option updates are full snapshots (ACP replaces the list).
-                        # Ignore pre-session announcements; setup response verifies the config.
-                        if self.session_id is not None:
-                            self.live_config = {o['id']: o.get('currentValue') for o in update.get('configOptions') or []
-                                                if isinstance(o, dict) and isinstance(o.get('id'), str)}
-                    else:
-                        self._update_usage_locked(update, session_id)
-            self._emit(EVENT_MAP.get(kind, kind), update)
+            with self.lock:
+                if self.session_id is not None and session_id != self.session_id:
+                    return
+                # ACP updates have a session ID but no prompt ID. Preserve setup/replay
+                # announcements, but never use idle turn data after the first dispatch.
+                if self.prompt_dispatched and not self.prompt_active and kind in TURN_UPDATES:
+                    return
+                if self.prompt_active and kind == 'agent_message_chunk' and update['content'].get('type') == 'text':
+                    text = update['content']['text']
+                    if not isinstance(text, str):
+                        raise ValueError('invalid text chunk')
+                    self.text_parts.append(text)
+                if kind == 'config_option_update':
+                    # Config option updates are full snapshots (ACP replaces the list).
+                    # Ignore pre-session announcements; setup response verifies the config.
+                    if self.session_id is not None:
+                        self.live_config = {o['id']: o.get('currentValue') for o in update.get('configOptions') or []
+                                            if isinstance(o, dict) and isinstance(o.get('id'), str)}
+                elif kind == 'usage_update':
+                    self._update_usage_locked(update, session_id)
+                self._emit(EVENT_MAP.get(kind, kind), update)
         elif method.startswith('_') and method.rsplit('/',1)[-1] in ('usage','model_audit','compaction') and '/' in method:
             kind = method.split('/')[1]
             if kind == 'model_audit':
@@ -911,17 +987,15 @@ class ACPClient:
             return True
 
     def prompt_turn(self, prompt, timeout, cancelled=None, *, permission_scope=None, dispatch_check=None):
-        self.text_parts.clear()
-        self.cancel_ack = None
-        try:
-            budget = self.remaining(timeout)
-            result = self.request('session/prompt', dict(sessionId=self.session_id, prompt=[dict(type='text', text=prompt)]),
-                                  budget - min(3, budget * 0.2), cancelled,
-                                  permission_scope=permission_scope, dispatch_check=dispatch_check)
-            return result.get('stopReason', 'unknown'), ''.join(self.text_parts)
-        except TimeoutError:
-            self._emit('timeout', dict(timeout=timeout, cancelAck=self.cancel_ack))
-            raise
+        with self.prompt_request_lock:
+            try:
+                budget = self.remaining(timeout)
+                result = self._prompt_request(dict(sessionId=self.session_id, prompt=[dict(type='text', text=prompt)]),
+                                              budget - min(3, budget * 0.2), cancelled, permission_scope, dispatch_check)
+                return result['stopReason'], ''.join(self.text_parts)
+            except TimeoutError:
+                self._emit('timeout', dict(timeout=timeout, cancelAck=self.cancel_ack, terminal_proof=self.terminal_proof))
+                raise
 
     def run_turn(self, cwd, prompt, model, timeout):
         if self.deadline is None:
@@ -1071,7 +1145,8 @@ def main():
     print(json.dumps(dict(agent=a.agent, model=model, stopReason=stop, error=error,
         elapsed_s=round(time.monotonic() - t0, 1), events=client.event_count, event_counts=client.counts,
         adapter_exit=rc, sessionId=client.session_id, text_chars=len(text), reader_failed=client.reader_failed,
-        cleanup_ok=client.close_ok, model_audit=client.model_audit, cancel_ack=client.cancel_ack, usage=client.usage_snapshot(), session_model=client.session_model)), file=sys.stderr)
+        cleanup_ok=client.close_ok, model_audit=client.model_audit, cancel_ack=client.cancel_ack, terminal_proof=client.terminal_proof,
+        usage=client.usage_snapshot(), session_model=client.session_model)), file=sys.stderr)
     if text:
         print(text)
     return 0 if stop == 'end_turn' and not error and rc == 0 and client.close_ok and not client.reader_failed else 1

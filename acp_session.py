@@ -20,7 +20,7 @@ import threading
 import time
 import uuid
 
-from acp import ACPClient, AdapterRPCError, PromptBlocked, load_registry, redact_diagnostic
+from acp import ACPClient, AdapterRPCError, PromptBlocked, SAME_SESSION_PROOFS, load_registry, redact_diagnostic
 
 SCHEMA_VERSION = 1
 SILENCE_WARN = 120
@@ -238,6 +238,10 @@ def classify_error(error=None, stop=None):
         return error.error_class
     if isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
         return 'timeout'
+    if isinstance(error, AdapterRPCError) and error.structured and re.search(
+            r'(?<![\w./\\-])(?:und_err_socket|other side closed|econnreset|socket hang up|connection reset)(?![\w/\\-])',
+            error.adapter_message, re.I):
+        return 'socket_error'  # structured RPC error only, not path fragments
     # Local exceptions can contain arbitrary paths or user arguments, not provider status.
     if isinstance(error, (OSError, ValueError, TypeError)):
         return 'adapter_error'
@@ -474,11 +478,11 @@ class Session:
         self.state.update(queue_length=len(self.queue), current_turn_id=self.current, updated_ts=time.time())
         atomic_state(self.path, versioned(self.snapshot()))
 
-    def finish(self, turn_id, stop, text='', error=None, usage=None, error_class=None):
+    def finish(self, turn_id, stop, text='', error=None, usage=None, error_class=None, terminal_proof='not_dispatched'):
         error_class = error_class or classify_error(error, stop)
         row = dict(role='assistant', turn_id=turn_id, stopReason=stop, text=text, error=error,
                    usage=usage, generation=self.state.get('generation'), error_class=error_class,
-                   **turn_outcome(stop))
+                   terminal_proof=terminal_proof, **turn_outcome(stop))
         if turn_id == self.cancel_requested_turn:
             row['cancel_requested'] = True
         self.record(versioned(row))
@@ -515,7 +519,10 @@ class Session:
                 if self.closing or self.state['status'] == 'error':
                     return
                 if self.client.reader_closed:
-                    self.fail('adapter transport closed')
+                    self.fail('adapter transport closed', terminal_proof='transport_closed')
+                    return
+                if getattr(self.client, 'prompt_frozen', False) is True:
+                    self.fail('adapter prompt termination unconfirmed', terminal_proof='uncertain')
                     return
                 if not self.queue or self.steering_inflight:
                     continue  # wait_for can return on timeout with a false predicate
@@ -532,6 +539,7 @@ class Session:
                 self.turn_clock = (time.monotonic(), time.time())
                 self.cancelled.clear()
                 self.state['status'] = 'running'
+                self.state.pop('recoverable_error', None)
                 self.save()
                 usage_before = self.client.usage_snapshot() if hasattr(self.client, 'usage_snapshot') else None
 
@@ -558,6 +566,7 @@ class Session:
                         stop = 'interrupted'
                 finally:
                     self.cv.acquire()
+                proof = 'transport_closed' if self.client.reader_closed else self.client.terminal_proof
                 usage_after = self.client.usage_snapshot() if hasattr(self.client, 'usage_snapshot') else None
                 usage = dict(before=usage_before, after=None, context_used_delta=None,
                              fresh_this_turn=False, measurement_status='not_reported_this_turn',
@@ -578,10 +587,21 @@ class Session:
                                  input_tokens=None, output_tokens=None,
                                  cache_read_tokens=None, cache_write_tokens=None, billed_cost=None,
                                  note='ACP usage_update = context occupancy tokens; in/out/cache split not exposed by pi-acp adapter')
-                self.finish(turn_id, stop, text, error, usage=usage, error_class=error_class)
-                failed_turn, self.current, self.turn_clock = self.current, None, None
-                if stop == 'error' and error and not self.closing:
-                    self.fail(error, turn_id=failed_turn, error_class=error_class)
+                self.finish(turn_id, stop, text, error, usage=usage, error_class=error_class, terminal_proof=proof)
+                self.current = self.turn_clock = None
+                if stop == 'error' and not self.closing:
+                    if error_class in ('timeout', 'socket_error') and proof in SAME_SESSION_PROOFS:
+                        # A valid reply permits a new send, not dispatch of work queued before the failure.
+                        self.skip_queue('skipped')
+                        self.state.update(status='idle', last_error=error, error_class=error_class,
+                                          recoverable_error=dict(message=error, error_class=error_class,
+                                              terminal_proof=proof, turn_id=turn_id, ts=time.time()))
+                        self.save()
+                        continue
+                    self.fail(error, turn_id=turn_id, error_class=error_class, terminal_proof=proof)
+                    return
+                if proof == 'transport_closed' and not self.closing:
+                    self.fail('adapter transport closed', turn_id=turn_id, terminal_proof=proof)
                     return
                 if self.state['status'] != 'error':
                     self.state['status'] = 'idle'
@@ -591,16 +611,18 @@ class Session:
         while self.queue:
             self.finish(self.queue.popleft()[0], stop)
 
-    def fail(self, error, turn_id=None, error_class=None):
+    def fail(self, error, turn_id=None, error_class=None, terminal_proof=None):
         # Condition uses an RLock: safe whether or not caller already holds cv.
         with self.cv:
-            self._fail_locked(error, turn_id, error_class)
+            self._fail_locked(error, turn_id, error_class, terminal_proof)
 
-    def _fail_locked(self, error, turn_id, error_class):
+    def _fail_locked(self, error, turn_id, error_class, terminal_proof):
         terminal = self.state.get('terminal_error')
         if not terminal:
             terminal = self.state['terminal_error'] = dict(message=error, error_class=error_class or classify_error(error),
                 turn_id=turn_id if turn_id is not None else self.current, ts=time.time())
+            if terminal_proof is not None:
+                terminal['terminal_proof'] = terminal_proof
         self.state.update(status='error', last_error=terminal['message'],
                           error_class=terminal['error_class'])
         self.cv.notify_all()
@@ -680,7 +702,8 @@ class Session:
                     raise ControlRejected('stale or invalid permission decision')
                 return versioned(dict(status='permission_' + decision, request_id=str(req.get('request_id'))))
             if action == 'send':
-                if self.closing or self.state['status'] == 'error' or not self.worker.is_alive() or self.client.reader_closed:
+                if (self.closing or self.state['status'] == 'error' or not self.worker.is_alive()
+                        or self.client.reader_closed or getattr(self.client, 'prompt_frozen', False) is True):
                     raise ValueError('session is not accepting prompts')
                 if self.steering_uncertain:
                     raise ControlRejected('native steering is unresolved; close the session before further prompts')
@@ -832,6 +855,11 @@ def daemon(name, resume, ready_fd):
                 if state.get('capabilities', {}).get('loadSession') is not True or not state.get('sessionId'):
                     state = None
                     raise ValueError('resume unsupported')
+                prior_proof = (state.get('terminal_error') or {}).get('terminal_proof')
+                if prior_proof in ('uncertain', 'transport_closed') and state.get('adapter_cleanup_confirmed') is not True:
+                    state = None  # Preserve the prior checkpoint; do not start another adapter.
+                    phase = 'prior adapter cleanup was not confirmed; cannot resume this session'
+                    raise ValueError(phase)
             elif (path / 'state.json').exists():
                 phase = 'session already exists; use resume or a different name'
                 raise ValueError(phase)
@@ -866,7 +894,7 @@ def daemon(name, resume, ready_fd):
                              lifecycle='starting', _activity_clock=None, _turn_clock=None,
                              queue_length=0, current_turn_id=None, updated_ts=time.time())
                 for key in ('cleanup_error', 'cleanup_error_class', 'adapter_cleanup_confirmed',
-                            'cancel_send_error', 'cancel_send_error_class'):
+                            'cancel_send_error', 'cancel_send_error_class', 'recoverable_error'):
                     state.pop(key, None)
                 state = versioned(state)
                 atomic_state(path, state)

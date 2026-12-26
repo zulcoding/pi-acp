@@ -114,7 +114,7 @@ python3 acp_session.py send s1 --prompt "hello" --wait
 python3 acp.py run pi --cwd /path/to/repo --model myprovider/some-model --prompt "hello"   # single turn, no daemon
 ```
 
-### Opt-in continuation after `max_tokens`
+### Opt-in continuation after `max_tokens` or a confirmed terminal error
 
 ```bash
 python3 pi_subagent.py send myproj-sol-1 --prompt "<delta only>" --wait --max-resumes 2
@@ -132,11 +132,28 @@ The default and `0` still work with older daemons. Use only with one writer per 
 After a clean `max_tokens` stop, the wrapper sends a short
 continuation prompt to the same verified daemon, telling the model to check
 state and not repeat completed actions. The daemon still enforces its context
-cap. No other stop is retried: timeouts and failures can leave side effects
-uncertain; cancellation, refusal, lane/context blocks and `max_turn_requests`
-are not output truncation. A recorded cancel request (`cancel_requested: true`
-on the turn's result) prevents auto-resume even if the adapter reports
-`max_tokens`. The prompt is not a guarantee against repeats.
+cap. For a prompt timeout or a socket-class error reported by the adapter,
+partial output is checkpointed and already queued turns are marked `skipped`,
+even if the prompt is confirmed stopped. Only a new send can start another
+turn. The wrapper can send a recovery prompt only with a positive
+`--max-resumes` limit and `terminal_proof` of `prompt_response` or `cancel_ack`
+(a valid reply to that exact prompt request). The recovery prompt tells the
+model to verify state and report uncertain effects rather than replay them.
+A terminal reply proves the turn ended, not what its actions did.
+
+If `terminal_proof` is `uncertain`, the client and session stop accepting
+prompts. `transport_closed` also forbids same-session continuation. Neither
+case triggers a new prompt. After adapter cleanup is confirmed, recovery is
+a separate, explicit `acp_session.py resume <name>` if supported; it loads
+history without replaying the failed prompt or its queue. Inspect side effects
+before deciding what to send next. Cancellation (including
+`cancel_requested: true` on a failed or `max_tokens` turn), refusal,
+lane/context blocks and `max_turn_requests` never trigger auto-resume.
+
+`PI_ACP_SILENCE_TIMEOUT=<seconds>` optionally fails a prompt early when the
+adapter sends nothing for that long (default off). The silence window starts
+at dispatch and resets with inbound activity, but never extends the wall-clock
+request deadline. Long silent thinking can be legitimate.
 
 This is a new ACP turn, not Anthropic Resumable Messages or a provider
 resumption token. Each turn has its own timeout. Prior output re-enters the
@@ -149,8 +166,8 @@ original result rows, including any reported context occupancy before/after
 (`usage`); `billed_cost` stays `null`. `result.text` concatenates segment text
 in order without a separator. `turn_id`, the other `result` fields (including
 `usage`), and `completed_successfully` describe the final segment. If the
-limit is reached and the final stop is still `max_tokens`, the turn remains
-incomplete and `resume_exhausted` is `true`. Clean incomplete stops, such as
+limit is reached and the final result is still eligible for continuation,
+`resume_exhausted` is `true` on a normal return. Clean incomplete stops, such as
 refusal, cancellation, or `max_turn_requests`, exit 0 with `ok: true` and
 `completed_successfully: false`.
 
