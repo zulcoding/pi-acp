@@ -221,7 +221,9 @@ def send_once(name, prompt, file, wait, timeout, role, instance):
     if not isinstance(turn_id, str) or not turn_id:
         raise CallError("ACP send did not return an accepted turn ID", name=name)
     if wait:
-        result = wait_for_turn(name, turn_id, timeout if timeout is not None else DEFAULT_WAIT)
+        # Client wait outlives prompt deadline + cancel-ack window so a
+        # terminal-proven timeout result is observed, not raced (Astra).
+        result = wait_for_turn(name, turn_id, (timeout + 120) if timeout is not None else DEFAULT_WAIT)
         if isinstance(result.get("usage"), dict) and result["usage"].get("fresh_this_turn"):
             usage = result["usage"].get("after") or {}
             info.update(context_used=usage.get("used"), context_size=usage.get("size"))
