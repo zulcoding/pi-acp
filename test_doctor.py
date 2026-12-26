@@ -272,6 +272,20 @@ class DoctorTests(unittest.TestCase):
         self.assertIn('PI_ACP_ASTRA_THOUGHT', lanes['detail'])
         self.assertNotIn('not-a-thought-level', lanes['detail'])
 
+    def test_malformed_provider_qualified_models_fail(self):
+        # Doctor must not pass a shape spawn (raw-value, fail-closed) can
+        # never match, and must not echo the configured value.
+        for model in (' provider/secret-model ', 'secret-provider/', '/secret-model',
+                      'provider//secret-model', 'provider/secret model', 'secret provider/model'):
+            with self.subTest(model=model):
+                cli.ROLES['sol']['model'] = model
+                lanes = self.run_doctor(expected_exit=1)['lane_config']
+                self.assertEqual(lanes['status'], 'fail')
+                self.assertIn('PI_ACP_SOL_MODEL', lanes['detail'])
+                self.assertNotIn('secret', lanes['detail'])
+        cli.ROLES['sol']['model'] = 'provider/org/model'
+        self.assertEqual(self.run_doctor(expected_exit=0)['lane_config']['status'], 'pass')
+
     def test_python_below_minimum_fails(self):
         with patch.object(sys, 'version_info', (3, 9, 18)):
             self.assertEqual(self.run_doctor(expected_exit=1)['python']['status'], 'fail')
