@@ -238,9 +238,10 @@ def classify_error(error=None, stop=None):
         return error.error_class
     if isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
         return 'timeout'
-    if re.search(r'und_err_socket|other side closed|econnreset|socket hang up|connection reset',
-                 str(error or '').lower()):
-        return 'socket_error'
+    if isinstance(error, AdapterRPCError) and re.search(
+            r'und_err_socket|other side closed|econnreset|socket hang up|connection reset',
+            str(error).lower()):
+        return 'socket_error'  # structured RPC error only, not local path text
     # Local exceptions can contain arbitrary paths or user arguments, not provider status.
     if isinstance(error, (OSError, ValueError, TypeError)):
         return 'adapter_error'
@@ -584,7 +585,9 @@ class Session:
                 self.finish(turn_id, stop, text, error, usage=usage, error_class=error_class)
                 failed_turn, self.current, self.turn_clock = self.current, None, None
                 if stop == 'error' and error and not self.closing:
-                    if error_class in ('timeout', 'socket_error'):
+                    terminal_proof = (getattr(self.client, 'cancel_ack', None) is not None
+                                      or getattr(self.client, 'reader_closed', False))
+                    if error_class in ('timeout', 'socket_error') and terminal_proof:
                         # Recoverable: partial output checkpointed in the
                         # turn result; session stays resumable same context
                         # instead of terminal lane_blocked.

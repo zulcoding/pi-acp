@@ -1,11 +1,12 @@
 import unittest
+from acp import AdapterRPCError
 from acp_session import classify_error
 from pi_subagent import can_resume
 
 class Classify(unittest.TestCase):
     def test_socket(self):
         for s in ('UND_ERR_SOCKET other side closed', 'ECONNRESET', 'socket hang up'):
-            self.assertEqual(classify_error(RuntimeError(s)), 'socket_error', s)
+            self.assertEqual(classify_error(AdapterRPCError('session/prompt', {'message': s})), 'socket_error', s)
     def test_timeout(self):
         self.assertEqual(classify_error(TimeoutError('x')), 'timeout')
 
@@ -23,3 +24,12 @@ class CanResume(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+class StructuredSocket(unittest.TestCase):
+    def test_local_path_text_not_socket(self):
+        self.assertNotEqual(classify_error(OSError('/tmp/socket hang up/file')),
+                            'socket_error')
+    def test_rpc_socket(self):
+        from acp import AdapterRPCError
+        e = AdapterRPCError('session/prompt', {'message': 'UND_ERR_SOCKET other side closed'})
+        self.assertEqual(classify_error(e), 'socket_error')
