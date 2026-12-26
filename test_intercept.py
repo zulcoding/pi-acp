@@ -123,6 +123,9 @@ class SessionAudit(unittest.TestCase):
         self.assertNotIn('secret prompt', json.dumps(audit))
         self.assertEqual(audit['prompt_chars'], 18)
         self.assertEqual(out['status'], 'queued')
+        # Acceptance echoes the effective (inherited) prompt timeout so
+        # send --wait can outlive the deadline instead of racing it.
+        self.assertEqual(out['timeout'], 60)
 
 class CapabilityModes(unittest.TestCase):
     def test_flags_honest(self):
@@ -143,6 +146,7 @@ class CapabilityModes(unittest.TestCase):
         s.queue.append(('old', 'old prompt', 60))
         out = s.action(dict(action='send', prompt='new direction', mode='interrupt_restart', actor='monitor-1'))
         self.assertEqual(out['status'], 'interrupt_restart_queued')
+        self.assertEqual(out['timeout'], 60)
         self.assertEqual(s.queue[0][1], 'new direction')
         self.assertTrue(s.client.cancelled)
         s.finish('cur', 'max_tokens')

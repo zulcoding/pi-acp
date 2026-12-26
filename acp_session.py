@@ -30,6 +30,7 @@ MAX_TOKENS = 272000
 CONTEXT_HEADROOM = 16_384
 CONTEXT_SAMPLE_WAIT = 3.0
 SEND_WAIT_TIMEOUT = 1800
+SEND_WAIT_GRACE = 120
 NATIVE_STEER_TIMEOUT = 30
 _CONFIG_UNREAD = object()
 # Verified subagent lanes. Model IDs are provider-specific in Pi
@@ -374,6 +375,28 @@ def positive(value):
     if value <= 0:
         raise ValueError('timeout must be positive')
     return value
+
+
+def send_wait_limit(explicit, acceptance):
+    """Client wait for an accepted send: effective prompt timeout + grace.
+
+    The daemon resolves the effective timeout (explicit, else inherited
+    session timeout) and echoes it in the acceptance; trusting only the
+    explicit value races the deadline when --timeout is omitted on a
+    session spawned with a custom timeout. Fail closed when neither the
+    acceptance nor the caller proves the effective timeout (old daemon):
+    the turn is accepted, so surface its id for a manual wait instead of
+    guessing a limit that could expire before terminal proof.
+    """
+    raw = acceptance.get('timeout') if isinstance(acceptance, dict) else None
+    if raw is None:
+        raw = explicit
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+        turn_id = acceptance.get('turn_id') if isinstance(acceptance, dict) else None
+        raise ControlRejected(
+            'send accepted but effective prompt timeout unknown; '
+            'wait for the turn manually', turn_id=turn_id)
+    return raw + SEND_WAIT_GRACE
 
 
 class Session:
@@ -773,7 +796,8 @@ class Session:
                         with self.persist_action():
                             self.save()
                     self.cv.notify()
-                    return versioned(dict(status='interrupt_restart_queued', turn_id=turn_id, **cancellation))
+                    return versioned(dict(status='interrupt_restart_queued', turn_id=turn_id,
+                                          timeout=timeout, **cancellation))
                 timeout = positive(req.get('timeout') or self.state['timeout'])
                 turn_id = uuid.uuid4().hex
                 with self.persist_action():
@@ -785,7 +809,7 @@ class Session:
                     self.queue.append((turn_id, prompt, timeout))
                     self.save()
                 self.cv.notify()
-                return versioned(dict(status='queued', turn_id=turn_id))
+                return versioned(dict(status='queued', turn_id=turn_id, timeout=timeout))
             if action in ('cancel', 'close'):
                 expected = req.get('lane_instance') if action == 'close' else None
                 if expected is not None and expected != self.state.get('daemon_instance'):
@@ -1225,7 +1249,9 @@ def main():
     send.add_argument('--wait', action='store_true')
     send.add_argument('--mode', choices=('queue', 'native', 'interrupt_restart'), default='queue',
                       help='queue=next turn (default, never interrupts); native=_session/steering if advertised; interrupt_restart=cancel current then run this first')
-    send.add_argument('--timeout', type=positive)
+    send.add_argument('--timeout', type=positive,
+                      help='prompt timeout; omitted inherits the session timeout; '
+                           '--wait waits effective timeout + 120s cancel grace')
     send.add_argument('--lane-instance', help=argparse.SUPPRESS)
     for cmd in ('status', 'events', 'cancel', 'close', 'resume', 'wait'):
         child = sub.add_parser(cmd, aliases=['interrupt'] if cmd == 'cancel' else [])
@@ -1338,7 +1364,8 @@ def dispatch(a):
             if a.wait:
                 cancellation = {key: result[key] for key in ('cancel_sent', 'cancel_send_error', 'cancel_send_error_class')
                                 if key in result}
-                result = {**wait_result(path, result['turn_id'], a.timeout or SEND_WAIT_TIMEOUT), **cancellation}
+                result = {**wait_result(path, result['turn_id'],
+                                        send_wait_limit(a.timeout, result)), **cancellation}
             if a.cmd == 'steer':
                 result.setdefault('note', 'queued-next-turn; not injected into the current turn' if a.mode == 'queue' else a.mode)
         elif a.cmd == 'wait':
