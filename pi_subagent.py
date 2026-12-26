@@ -575,9 +575,16 @@ def doctor_lanes():
     problems, unqualified = [], []
     for role, config in ROLES.items():
         prefix = f'PI_ACP_{role.upper()}'
-        model = config['model'].strip()
-        if not model:
+        model = config['model']
+        if not model.strip():
             problems.append(f'{prefix}_MODEL must be non-empty.')
+        elif model != model.strip() or any(ch.isspace() for ch in model) or (
+                '/' in model and not all(model.split('/'))):
+            # Spawn verifies the raw value fail-closed, so doctor must not
+            # pass a shape spawn can never match: surrounding/internal
+            # whitespace, or an empty provider/model segment.
+            problems.append(f'{prefix}_MODEL must be a provider/model ID without whitespace '
+                            'or empty segments.')
         elif '/' not in model:
             # Pi model IDs are provider/model; a bare default almost
             # certainly has no provider configured behind it yet.
