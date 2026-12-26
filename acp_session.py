@@ -408,7 +408,9 @@ class Session:
                     and effective_model == model and effective_thought == thought
                     and self.state.get('permission') in ('deny', 'ask', 'allow')
                     and self.client.permission == self.state['permission']
-                    and not (role == 'astra' and self.state['permission'] == 'allow'))
+                    and not (role == 'astra' and self.state['permission'] == 'allow')
+                    and not (role == 'astra' and self.state['permission'] == 'ask'
+                             and (self.state.get('permission_scope') or 'all') == 'mutating'))
         return dict(role=role, model=effective_model, thought=effective_thought, verified=verified,
                     instance=self.state.get('daemon_instance'))
 
@@ -873,7 +875,8 @@ def daemon(name, resume, ready_fd):
                 timeout = state['timeout']
                 client = ACPClient(state['agent'], spec, events, state['permission'], opts.get('env'),
                                    time.monotonic() + timeout, quiet=True,
-                                   thought_level=state.get('thought_level_requested'))
+                                   thought_level=state.get('thought_level_requested'),
+                                   permission_scope=state.get('permission_scope') or 'all')
                 try:
                     client.start()
                     phase = 'adapter initialize failed'
@@ -1155,9 +1158,12 @@ def start_options(a):
         raise ControlRejected('Pi role requires its exact model and thought level', 'lane_blocked')
     if role == 'astra' and a.permission == 'allow':
         raise ControlRejected('Astra review sessions cannot use permission allow', 'lane_blocked')
+    if role == 'astra' and a.permission == 'ask' and getattr(a, 'permission_scope', 'all') == 'mutating':
+        raise ControlRejected('Astra review sessions cannot auto-approve read-only tools', 'lane_blocked')
     return dict(env=env, state=dict(name=a.name, agent=a.agent, cwd=str(cwd), role=role,
                                    model_requested=None if model == 'none' else model,
                                    model_effective=None, permission=a.permission, timeout=a.timeout,
+                                   permission_scope=getattr(a, 'permission_scope', 'all'),
                                    thought_level_requested=thought))
 
 
@@ -1178,6 +1184,8 @@ def main():
     start.add_argument('--permission', choices=('deny', 'allow', 'ask'), default='deny',
                        help='ask = surface pending tool permissions to monitor for approve/deny (timeout denies)')
     start.add_argument('--thought-level', help='ACP thought_level config value, e.g. high')
+    start.add_argument('--permission-scope', choices=('all', 'mutating'), default='all',
+                       help='with ask: mutating auto-approves read-only tool kinds, asks only for mutating/unknown')
     start.add_argument('--role', choices=PI_ROLES, help='require a verified Pi subagent lane')
     start.add_argument('--env', action='append', default=[])
     start.add_argument('--timeout', type=positive, default=900)
