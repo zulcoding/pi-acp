@@ -58,6 +58,7 @@ jobs:
           print('doctor smoke ok:', {k: v['status'] for k, v in checks.items()})
           PY
       - name: Offline test suite (fake ACP adapter, no credentials)
-        # -W error::ResourceWarning: leaked subprocesses/pipes fail CI
-        # instead of passing with warnings nobody reads.
-        run: python3 -W error::ResourceWarning -m unittest discover -v
+        # run_tests.py collects finalizer ResourceWarnings via an
+        # unraisable hook and fails on leaks; -W error cannot, because
+        # __del__ warnings are unraisable and only get printed.
+        run: python3 run_tests.py -v
