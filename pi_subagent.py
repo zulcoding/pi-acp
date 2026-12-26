@@ -21,7 +21,7 @@ sys.path.insert(0, str(ACP.parent))
 _dont_write_bytecode = sys.dont_write_bytecode
 try:
     sys.dont_write_bytecode = True
-    from acp import redact_diagnostic, redact_secrets
+    from acp import SAME_SESSION_PROOFS, redact_diagnostic, redact_secrets
     from acp_session import session_dir, validate_private_dir
 finally:
     sys.dont_write_bytecode = _dont_write_bytecode
@@ -39,6 +39,12 @@ CONTINUE_PROMPT = (
     "The previous turn stopped at the output limit. Continue the task from where it stopped. "
     "Do not repeat completed tool actions or side effects. Verify the current state before any "
     "mutating action. If the task is already complete, say so briefly instead of redoing work."
+)
+RECOVERY_PROMPT = (
+    "The previous turn failed. Inspect the current state and verify which actions actually took effect. "
+    "Do not replay the original prompt or repeat completed or uncertain side effects. "
+    "Continue only work you can verify is still needed and safe; if you cannot verify an effect, "
+    "report it instead of retrying it."
 )
 SCHEMA_VERSION = 1  # wrapper output; also used when the daemon predates versioning
 
@@ -270,11 +276,14 @@ def resume_diagnostics(segments, unobserved_turn_id=None, *, include_result=Fals
 def can_resume(result):
     if result.get("cancel_requested") is True:
         return False  # never resume a cancelled turn
+    proof = result.get("terminal_proof")
     if result.get("stopReason") == "max_tokens":
-        return result.get("error_class") in (None, "none") and not result.get("error")
-    # Timeout/socket: partial output checkpointed, session resumable.
+        # Keep compatibility with older daemons' clean max_tokens results.
+        return (proof in (None, "prompt_response")
+                and result.get("error_class") in (None, "none") and not result.get("error"))
     return (result.get("stopReason") == "error"
-            and result.get("error_class") in ("timeout", "socket_error"))
+            and result.get("error_class") in ("timeout", "socket_error")
+            and proof in SAME_SESSION_PROOFS)
 
 
 def validate_resume_options(max_resumes, *, wait=True):
@@ -311,8 +320,9 @@ def send(name, prompt, file, wait, timeout, role=None, instance=None, max_resume
     for _ in range(max_resumes):
         if not can_resume(out["result"]):
             break
+        prompt = CONTINUE_PROMPT if out["result"].get("stopReason") == "max_tokens" else RECOVERY_PROMPT
         try:
-            out = send_once(name, CONTINUE_PROMPT, None, True, timeout, role, instance)
+            out = send_once(name, prompt, None, True, timeout, role, instance)
         except CallError as exc:
             exc.details.update(resume_diagnostics(segments, exc.details.get("turn_id"),
                                                   result=exc.details.get("result")),
@@ -638,7 +648,7 @@ def main():
     p.add_argument("--timeout", type=positive, help="prompt timeout; also the wait limit with --wait (default wait 1800s)")
     p.add_argument("--role", choices=ROLES, help="require the session to match this role")
     p.add_argument("--max-resumes", type=resume_limit, metavar="N",
-                   help="continue after max_tokens/timeout/socket error, up to N times (0..3, default 0; requires --wait)")
+                   help="continue after max_tokens or confirmed terminal timeout/socket error (0..3, default 0; requires --wait)")
 
     p = sub.add_parser("wait", help="retrieve a previously queued turn without sending a prompt")
     p.add_argument("name")
@@ -658,7 +668,7 @@ def main():
     p.add_argument("--timeout", type=positive, default=DEFAULT_WAIT)
     p.add_argument("--close", action="store_true", help="close the session even if send or wait fails")
     p.add_argument("--max-resumes", type=resume_limit, metavar="N",
-                   help="continue after max_tokens/timeout/socket error, up to N times (0..3, default 0)")
+                   help="continue after max_tokens or confirmed terminal timeout/socket error (0..3, default 0)")
 
     for cmd in ("status", "close", "cancel"):
         p = sub.add_parser(cmd)

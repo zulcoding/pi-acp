@@ -121,6 +121,34 @@ class AutoResumeTest(unittest.TestCase):
         self.assertFalse(out['completed_successfully'])
         self.assertFalse(out['resume_exhausted'])
 
+    def test_confirmed_timeout_and_socket_require_opt_in_and_use_recovery_prompt(self):
+        for limit in (0, 1):
+            for error_class, proof in (('timeout', 'cancel_ack'), ('socket_error', 'prompt_response')):
+                with self.subTest(limit=limit, error_class=error_class):
+                    self.turns.clear()
+                    self.responses = [dict(stopReason='error', error_class=error_class, error='failed', text='partial',
+                                           terminal_proof=proof, completed_successfully=False), 'end_turn']
+                    out = self.send('--max-resumes', str(limit))
+                    self.assertEqual(len(self.turns), 1 + limit)
+                    self.assertEqual(out['completed_successfully'], bool(limit))
+                    if limit:
+                        next_prompt = self.turns[1].args[5]
+                        self.assertEqual(next_prompt, wrapper.RECOVERY_PROMPT)
+                        self.assertIn('completed or uncertain side effects', next_prompt)
+                        self.assertEqual(out['segments'][0]['terminal_proof'], proof)
+
+    def test_uncertain_or_closed_timeout_never_sends_a_continuation(self):
+        for limit in (0, 3):
+            for proof in (None, 'uncertain', 'transport_closed'):
+                with self.subTest(limit=limit, proof=proof):
+                    self.turns.clear()
+                    self.responses = [dict(stopReason='error', error_class='timeout', error='failed',
+                                           terminal_proof=proof, completed_successfully=False)]
+                    out = self.send('--max-resumes', str(limit))
+                    self.assertFalse(out['completed_successfully'])
+                    self.assertFalse(out.get('resume_exhausted'))
+                    self.assertEqual(len(self.turns), 1)
+
     def test_failure_takes_precedence_over_max_tokens(self):
         self.responses = [dict(stopReason='max_tokens', error_class='timeout', completed_successfully=False)]
         out = self.send('--max-resumes', '3')

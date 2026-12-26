@@ -91,7 +91,8 @@ for line in sys.stdin:
                 options.append(dict(optionId='no', kind='reject_once'))
             send(id='perm', method='session/request_permission', params=dict(sessionId=sid, options=options))
             update('plan', entries=[])
-        elif prompt not in ('long', 'ignore-cancel', 'drift-on-cancel'):
+        elif prompt not in ('long', 'ignore-cancel', 'drift-on-cancel', 'socket-on-cancel',
+                           'invalid-on-cancel', 'exit-on-cancel'):
             if os.environ.get('TEST_PI') and prompt != 'no-usage':
                 update('usage_update', used=272000 if prompt == 'fill-context' else 1000, size=272000)
             if prompt == 'drift':
@@ -113,7 +114,19 @@ for line in sys.stdin:
             continue
         result = dict(outcome='failed')
     elif method == 'session/cancel':
-        if pending is not None and not ignore_cancel:
+        if pending is not None and prompt == 'exit-on-cancel':
+            sys.exit(0)
+        if pending is not None and prompt == 'socket-on-cancel':
+            send(id=pending, error=dict(code=-32603, message='UND_ERR_SOCKET other side closed'))
+            send(id=pending, result=dict(stopReason='cancelled'))  # stale reply for a finished request
+            update('agent_message_chunk', content=dict(type='text', text='late message'))
+            update('agent_thought_chunk', content=dict(type='text', text='late thought'))
+            update('usage_update', used=999, size=1000)
+            update('available_commands_update', availableCommands=[])
+            pending = None
+        elif pending is not None and prompt == 'invalid-on-cancel':
+            send(id=pending, result={})
+        elif pending is not None and not ignore_cancel:
             if os.environ.get('TEST_PI'):
                 update('usage_update', used=1000, size=272000)
                 if prompt == 'drift-on-cancel':
