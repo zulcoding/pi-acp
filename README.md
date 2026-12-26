@@ -132,9 +132,15 @@ The default and `0` still work with older daemons. Use only with one writer per 
 After a clean `max_tokens` stop, the wrapper sends a short
 continuation prompt to the same verified daemon, telling the model to check
 state and not repeat completed actions. The daemon still enforces its context
-cap. No other stop is retried: timeouts and failures can leave side effects
-uncertain; cancellation, refusal, lane/context blocks and `max_turn_requests`
-are not output truncation. A recorded cancel request (`cancel_requested: true`
+cap. Timeout and socket-class errors (`UND_ERR_SOCKET`, connection reset)
+are also resumable: partial output is checkpointed in the turn result, the
+session returns to idle instead of terminal error, and the continuation
+prompt tells the model to check state first — side effects may still be
+uncertain, so resume stays opt-in and bounded. Cancellation, refusal,
+lane/context blocks and `max_turn_requests` are never resumed.
+`PI_ACP_SILENCE_TIMEOUT=<seconds>` optionally fails a prompt early when the
+adapter sends nothing for that long (default off; long silent thinking is
+legitimate), instead of waiting out the full wall-clock timeout. A recorded cancel request (`cancel_requested: true`
 on the turn's result) prevents auto-resume even if the adapter reports
 `max_tokens`. The prompt is not a guarantee against repeats.
 

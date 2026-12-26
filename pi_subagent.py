@@ -268,8 +268,13 @@ def resume_diagnostics(segments, unobserved_turn_id=None, *, include_result=Fals
 
 
 def can_resume(result):
-    return (result.get("stopReason") == "max_tokens" and result.get("error_class") in (None, "none")
-            and not result.get("error") and result.get("cancel_requested") is not True)
+    if result.get("cancel_requested") is True:
+        return False  # never resume a cancelled turn
+    if result.get("stopReason") == "max_tokens":
+        return result.get("error_class") in (None, "none") and not result.get("error")
+    # Timeout/socket: partial output checkpointed, session resumable.
+    return (result.get("stopReason") == "error"
+            and result.get("error_class") in ("timeout", "socket_error"))
 
 
 def validate_resume_options(max_resumes, *, wait=True):
@@ -633,7 +638,7 @@ def main():
     p.add_argument("--timeout", type=positive, help="prompt timeout; also the wait limit with --wait (default wait 1800s)")
     p.add_argument("--role", choices=ROLES, help="require the session to match this role")
     p.add_argument("--max-resumes", type=resume_limit, metavar="N",
-                   help="continue after max_tokens, up to N times (0..3, default 0; requires --wait)")
+                   help="continue after max_tokens/timeout/socket error, up to N times (0..3, default 0; requires --wait)")
 
     p = sub.add_parser("wait", help="retrieve a previously queued turn without sending a prompt")
     p.add_argument("name")
@@ -653,7 +658,7 @@ def main():
     p.add_argument("--timeout", type=positive, default=DEFAULT_WAIT)
     p.add_argument("--close", action="store_true", help="close the session even if send or wait fails")
     p.add_argument("--max-resumes", type=resume_limit, metavar="N",
-                   help="continue after max_tokens, up to N times (0..3, default 0)")
+                   help="continue after max_tokens/timeout/socket error, up to N times (0..3, default 0)")
 
     for cmd in ("status", "close", "cancel"):
         p = sub.add_parser(cmd)

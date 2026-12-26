@@ -354,8 +354,20 @@ class ACPClient:
                     self._send(message, min(deadline, time.monotonic() + 2))
             else:
                 self._send(message, deadline)
-            if not slot[0].wait(max(0, deadline - time.monotonic())):
-                raise TimeoutError(f'{method} timed out')
+            silence_limit = 0
+            if prompt:
+                try:
+                    silence_limit = max(0, int(os.environ.get('PI_ACP_SILENCE_TIMEOUT') or 0))
+                except ValueError:
+                    silence_limit = 0
+            while not slot[0].wait(min(5, max(0, deadline - time.monotonic()))):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f'{method} timed out')
+                if silence_limit and self.last_activity:
+                    silent = time.monotonic() - self.last_activity[0]
+                    if silent > silence_limit:
+                        raise TimeoutError(
+                            f'{method} silence timeout ({int(silent)}s no adapter activity)')
         except TimeoutError:
             if prompt:
                 try:

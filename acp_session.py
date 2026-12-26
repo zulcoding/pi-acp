@@ -238,6 +238,9 @@ def classify_error(error=None, stop=None):
         return error.error_class
     if isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
         return 'timeout'
+    if re.search(r'und_err_socket|other side closed|econnreset|socket hang up|connection reset',
+                 str(error or '').lower()):
+        return 'socket_error'
     # Local exceptions can contain arbitrary paths or user arguments, not provider status.
     if isinstance(error, (OSError, ValueError, TypeError)):
         return 'adapter_error'
@@ -581,6 +584,17 @@ class Session:
                 self.finish(turn_id, stop, text, error, usage=usage, error_class=error_class)
                 failed_turn, self.current, self.turn_clock = self.current, None, None
                 if stop == 'error' and error and not self.closing:
+                    if error_class in ('timeout', 'socket_error'):
+                        # Recoverable: partial output checkpointed in the
+                        # turn result; session stays resumable same context
+                        # instead of terminal lane_blocked.
+                        self.state.update(status='idle', last_error=error,
+                                          error_class=error_class,
+                                          recoverable_error=dict(message=error,
+                                              error_class=error_class,
+                                              turn_id=failed_turn, ts=time.time()))
+                        self.save()
+                        continue
                     self.fail(error, turn_id=failed_turn, error_class=error_class)
                     return
                 if self.state['status'] != 'error':
