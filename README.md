@@ -182,6 +182,19 @@ Omitting `--max-resumes` or setting it to `0` adds no continuation metadata.
   with `acp_session.py permission` so a leading `-` is parsed as part of the token.
 - **Permission modes are not a sandbox.** `deny`, `ask`, and `allow` only
   govern ACP `session/request_permission` requests the adapter sends.
+- **Permission scope** (`--permission-scope all|mutating`, default
+  `all`): with `--permission ask`, `mutating` auto-approves read-only
+  tool kinds (`read`/`search`/`fetch`/`think`) and asks the monitor
+  only for mutating or unknown kinds (`edit`/`delete`/`move`/
+  `execute`/`other`/unrecognized, fail-closed). `deny` and `allow`
+  semantics are unchanged by scope.
+- **Event log coalescing + loud adapter failure:** contiguous
+  message/thought text deltas are merged into bounded event frames
+  (32 chunks / 8 KiB, order preserved, flushed before any other
+  event); if the adapter exits, an explicit `adapter_exit` event is
+  recorded and a mid-turn prompt fails as `adapter exited mid-turn`
+  instead of hanging. `usage_update` context occupancy and the
+  context cap are unchanged.
   Pi and the adapter run as your user; actions the adapter never asks about
   are not gated here. Use OS or container controls for hard isolation.
   Separate worktrees and review discipline help manage changes but do not

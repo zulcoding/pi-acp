@@ -181,6 +181,13 @@ def redact_secrets(obj):
         return [redact_secrets(v) for v in obj]
     return redact_diagnostic(obj) if isinstance(obj, str) else obj
 
+# ACP tool kinds that can mutate state or run code. Unknown/other kinds are
+# treated as mutating (fail-closed) for permission-scope classification.
+MUTATING_TOOL_KINDS = frozenset(('edit', 'delete', 'move', 'execute', 'other'))
+READONLY_TOOL_KINDS = frozenset(('read', 'search', 'fetch', 'think'))
+COALESCE_MAX_CHUNKS = 32
+COALESCE_MAX_BYTES = 8192
+
 EVENT_MAP = dict(agent_message_chunk='message', agent_thought_chunk='thought',
                  user_message_chunk='user_message', available_commands_update='commands',
                  current_mode_update='mode', config_option_update='config',
@@ -229,12 +236,16 @@ class AdapterRPCError(RuntimeError):
 
 
 class ACPClient:
-    def __init__(self, agent_name, spec, events_out, permission='deny', env=None, deadline=None, quiet=False, thought_level=None, permission_timeout=180):
+    def __init__(self, agent_name, spec, events_out, permission='deny', env=None, deadline=None, quiet=False, thought_level=None, permission_timeout=180, permission_scope='all'):
         self.thought_level = thought_level
         self.last_usage = None
         self.last_activity = None  # reader publishes one (monotonic, wall) snapshot per inbound RPC
         self.usage_seq = 0
         self.agent, self.spec, self.events_out, self.permission = agent_name, spec, events_out, permission
+        if permission_scope not in ('all', 'mutating'):
+            raise ValueError('permission_scope must be all or mutating')
+        self.gate_scope = permission_scope
+        self._coalesce = None  # [kind, data, chunks, bytes] contiguous delta buffer
         self.env, self.deadline, self.quiet = env or {}, deadline, quiet
         self.capabilities, self.agent_info, self.session_model = {}, None, {}
         self.session_options_supported = False
@@ -400,13 +411,19 @@ class ACPClient:
             with self.lock:
                 self.reader_failed |= not self.closing
                 self.reader_closed = True
+                mid_turn = self.prompt_active
                 self._finish_prompt_locked()
                 for slot in self.pending.values():
-                    slot[2] = {'message': 'adapter transport failed'}
+                    slot[2] = {'message': 'adapter exited mid-turn' if mid_turn else 'adapter transport failed'}
                     slot[0].set()
                 self.pending.clear()
+            self.flush_events()
+            if not self.closing:
+                # Loud fail: adapter death is an explicit event, never a hang.
+                self._emit('adapter_exit', dict(mid_turn=mid_turn, reader_failed=self.reader_failed))
 
     def _finish_prompt_locked(self):
+        self.flush_events()
         self.prompt_active = False
         self.prompt_slot = self.prompt_scope = self.prompt_cancelled = None
         self.pending_permissions.clear()  # never send an old reply into the next prompt
@@ -417,12 +434,47 @@ class ACPClient:
                 and time.monotonic() < self.prompt_deadline
                 and (self.prompt_cancelled is None or not self.prompt_cancelled.is_set()))
 
-    def _emit(self, kind, data):
+    def _emit_locked(self, kind, data):
+        self.event_count += 1
+        self.counts[kind] = self.counts.get(kind, 0) + 1
+        self.events_out.write(json.dumps(dict(ts=round(time.time(), 3), agent=self.agent, type=kind, data=redact_secrets(data))) + '\n')
+        self.events_out.flush()
+
+    def _flush_coalesce_locked(self):
+        if getattr(self, '_coalesce', None) is not None:
+            kind, data = self._coalesce[0], self._coalesce[1]
+            self._coalesce = None
+            self._emit_locked(kind, data)
+
+    def flush_events(self):
         with self.event_lock:
-            self.event_count += 1
-            self.counts[kind] = self.counts.get(kind, 0) + 1
-            self.events_out.write(json.dumps(dict(ts=round(time.time(), 3), agent=self.agent, type=kind, data=redact_secrets(data))) + '\n')
-            self.events_out.flush()
+            self._flush_coalesce_locked()
+
+    def _emit(self, kind, data):
+        # Coalesce contiguous message/thought text deltas (bounded) so a
+        # streaming burst does not become one event-log frame per token.
+        # Any other event flushes the buffer first, preserving order.
+        with self.event_lock:
+            text = None
+            if kind in ('message', 'thought') and isinstance(data, dict):
+                content = data.get('content')
+                if isinstance(content, dict) and content.get('type') == 'text' and isinstance(content.get('text'), str):
+                    text = content['text']
+            if text is None:
+                self._flush_coalesce_locked()
+                self._emit_locked(kind, data)
+                return
+            buf = getattr(self, '_coalesce', None)
+            if buf is not None and buf[0] == kind:
+                buf[1]['content']['text'] += text
+                buf[2] += 1
+                buf[3] += len(text.encode())
+                if buf[2] >= COALESCE_MAX_CHUNKS or buf[3] >= COALESCE_MAX_BYTES:
+                    self._flush_coalesce_locked()
+                return
+            self._flush_coalesce_locked()
+            import copy
+            self._coalesce = [kind, copy.deepcopy(data), 1, len(text.encode())]
 
     def _handle_notification(self, msg):
         method, params = msg['method'], msg.get('params', {})
@@ -485,7 +537,12 @@ class ACPClient:
             now = time.monotonic()
             valid = (self.session_id is not None and params.get('sessionId') == self.session_id
                      and self._prompt_accepts_permission_locked() and rid is not None)
-            if self.permission == 'ask' and valid and self.prompt_scope and options and len(self.pending_permissions) < 32:
+            tc0 = params.get('toolCall')
+            tool_kind = tc0.get('kind') if isinstance(tc0, dict) else None
+            readonly = tool_kind in READONLY_TOOL_KINDS
+            if (self.permission == 'ask' and valid and self.prompt_scope and options
+                    and len(self.pending_permissions) < 32
+                    and not (getattr(self, 'gate_scope', 'all') == 'mutating' and readonly)):
                 tc = params.get('toolCall')
                 tc = tc if isinstance(tc, dict) else {}
                 generation, turn_id = self.prompt_scope
@@ -503,8 +560,11 @@ class ACPClient:
                     self.permission_worker.start()
                 self.permission_changed.notify()
                 return
-            data = self._reply_permission_locked(rid, options, 'approve' if valid and self.permission == 'allow' else None,
+            auto = valid and (self.permission == 'allow' or
+                              (self.permission == 'ask' and getattr(self, 'gate_scope', 'all') == 'mutating' and readonly))
+            data = self._reply_permission_locked(rid, options, 'approve' if auto else None,
                                                  cancelled=not valid)
+            data.update(scope=getattr(self, 'gate_scope', 'all'), tool_kind=tool_kind)
         self._emit('permission', data)
 
     def _reply_permission_locked(self, rid, options, decision, *, cancelled=False, expires=None):

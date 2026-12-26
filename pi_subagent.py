@@ -164,14 +164,14 @@ def close_spawned(name, instance):
     return compact(call("close", name, "--lane-instance", instance))
 
 
-def spawn(role, name, cwd, permission, timeout):
+def spawn(role, name, cwd, permission, timeout, permission_scope='all'):
     if role == "astra" and permission == "allow":
         raise CallError("Astra review sessions cannot use --permission allow", error_class="lane_blocked")
     preset = ROLES[role]
     state = call(
         "start", "pi", "--name", name, "--cwd", cwd,
         "--role", role, "--model", preset["model"], "--thought-level", preset["thought"],
-        "--permission", permission, "--timeout", str(timeout),
+        "--permission", permission, "--permission-scope", permission_scope, "--timeout", str(timeout),
         timeout=timeout + PROCESS_GRACE,
     )
     try:
@@ -328,9 +328,9 @@ def cleanup_diagnostics(cleanup):
                 cleanup_error_class=cleanup.details.get("cleanup_error_class") or cleanup.details["error_class"])
 
 
-def run(role, name, cwd, permission, prompt, file, timeout, close, max_resumes=0):
+def run(role, name, cwd, permission, prompt, file, timeout, close, max_resumes=0, permission_scope='all'):
     validate_resume_options(max_resumes)
-    spawned = spawn(role, name, cwd, permission, timeout)
+    spawned = spawn(role, name, cwd, permission, timeout, permission_scope)
     out = None
     try:
         out = send(name, prompt, file, True, timeout, role, spawned["lane_instance"], max_resumes)
@@ -614,6 +614,8 @@ def main():
     p.add_argument("--name", required=True)
     p.add_argument("--cwd", required=True)
     p.add_argument("--permission", choices=("deny", "allow", "ask"), default="deny")
+    p.add_argument("--permission-scope", choices=("all", "mutating"), default="all",
+                   help="with ask: mutating auto-approves read-only kinds, asks only mutating/unknown")
     p.add_argument("--timeout", type=positive, default=DEFAULT_WAIT)
 
     p = sub.add_parser("send", help="send a brief / follow-up (delta only) to a session")
@@ -640,6 +642,8 @@ def main():
     src.add_argument("--prompt")
     src.add_argument("--file")
     p.add_argument("--permission", choices=("deny", "allow", "ask"), default="deny")
+    p.add_argument("--permission-scope", choices=("all", "mutating"), default="all",
+                   help="with ask: mutating auto-approves read-only kinds, asks only mutating/unknown")
     p.add_argument("--timeout", type=positive, default=DEFAULT_WAIT)
     p.add_argument("--close", action="store_true", help="close the session even if send or wait fails")
     p.add_argument("--max-resumes", type=resume_limit, metavar="N",
@@ -657,7 +661,7 @@ def main():
         print(json.dumps(out))
         return 0 if out['ok'] else 1
     if a.cmd == "spawn":
-        out = spawn(a.role, a.name, a.cwd, a.permission, a.timeout)
+        out = spawn(a.role, a.name, a.cwd, a.permission, a.timeout, a.permission_scope)
     elif a.cmd == "send":
         if a.max_resumes is not None and not a.wait:
             parser.error("send --max-resumes requires --wait")
@@ -667,7 +671,7 @@ def main():
         out = {"ok": True, "turn_id": a.turn, "result": result,
                "completed_successfully": result.get("completed_successfully")}
     elif a.cmd == "run":
-        out = run(a.role, a.name, a.cwd, a.permission, a.prompt, a.file, a.timeout, a.close, a.max_resumes or 0)
+        out = run(a.role, a.name, a.cwd, a.permission, a.prompt, a.file, a.timeout, a.close, a.max_resumes or 0, a.permission_scope)
     elif a.cmd == "status":
         state = call("status", a.name)
         out = {"ok": True, **compact(state), "pending_permissions": state.get("pending_permissions", [])}
