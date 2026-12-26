@@ -521,12 +521,14 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(timed.returncode, 1)
         self.assertIn('timed out waiting', timed.stderr)
         self.assertEqual(json.loads(timed.stderr)['turn_id'], active)
-        queued_timeout = self.call('send', 'task', '--prompt', 'queued', '--wait', '--timeout', '1', check=False)
-        queued = json.loads(queued_timeout.stderr)['turn_id']
-        self.assertEqual(json.loads(queued_timeout.stderr)['status'], 'wait_timeout')
-        self.call('cancel', 'task', '--turn', active)
-        self.assertEqual(self.call('wait', 'task', '--turn', queued)['text'], '2:queued')
-        self.assertEqual((self.root / 'count').read_text(), '2')
+        # send --wait waits effective prompt timeout + 120s grace, so the
+        # queued turn's terminal result (skipped after the active turn's
+        # prompt timeout freezes dispatch) is observed instead of the
+        # client racing the deadline with wait_timeout (Dot R1 #12 P2).
+        queued_result = self.call('send', 'task', '--prompt', 'queued', '--wait', '--timeout', '1')
+        self.assertEqual((queued_result['stopReason'], queued_result['terminal_proof']),
+                         ('skipped', 'not_dispatched'))
+        self.assertEqual((self.root / 'count').read_text(), '1')
     def test_close_without_cancel_ack(self):
         self.start()
         turn = self.send('ignore-cancel')['turn_id']

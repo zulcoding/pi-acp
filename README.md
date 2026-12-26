@@ -114,6 +114,12 @@ python3 acp_session.py send s1 --prompt "hello" --wait
 python3 acp.py run pi --cwd /path/to/repo --model myprovider/some-model --prompt "hello"   # single turn, no daemon
 ```
 
+`send --timeout` sets the prompt timeout; omitted, the turn inherits the
+session timeout from spawn/start. Either way `send --wait` waits the
+effective prompt timeout + 120s cancel grace (the daemon echoes the
+effective timeout in its acceptance), so a terminal-proven timeout result
+is observed instead of raced. Standalone `wait --timeout` is unchanged.
+
 ### Opt-in continuation after `max_tokens` or a confirmed terminal error
 
 ```bash

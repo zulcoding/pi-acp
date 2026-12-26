@@ -22,7 +22,7 @@ _dont_write_bytecode = sys.dont_write_bytecode
 try:
     sys.dont_write_bytecode = True
     from acp import SAME_SESSION_PROOFS, redact_diagnostic, redact_secrets
-    from acp_session import session_dir, validate_private_dir
+    from acp_session import send_wait_limit, session_dir, validate_private_dir
 finally:
     sys.dont_write_bytecode = _dont_write_bytecode
 
@@ -221,9 +221,14 @@ def send_once(name, prompt, file, wait, timeout, role, instance):
     if not isinstance(turn_id, str) or not turn_id:
         raise CallError("ACP send did not return an accepted turn ID", name=name)
     if wait:
-        # Client wait outlives prompt deadline + cancel-ack window so a
-        # terminal-proven timeout result is observed, not raced (Astra).
-        result = wait_for_turn(name, turn_id, (timeout + 120) if timeout is not None else DEFAULT_WAIT)
+        # Client wait outlives the effective prompt deadline (explicit, or
+        # inherited session timeout echoed in the acceptance) + cancel-ack
+        # window so a terminal-proven timeout result is observed, not raced.
+        try:
+            wait_limit = send_wait_limit(timeout, result)
+        except ValueError as exc:
+            raise CallError(str(exc), turn_id=turn_id, name=name) from None
+        result = wait_for_turn(name, turn_id, wait_limit)
         if isinstance(result.get("usage"), dict) and result["usage"].get("fresh_this_turn"):
             usage = result["usage"].get("after") or {}
             info.update(context_used=usage.get("used"), context_size=usage.get("size"))
@@ -647,7 +652,9 @@ def main():
     src.add_argument("--prompt")
     src.add_argument("--file")
     p.add_argument("--wait", action="store_true")
-    p.add_argument("--timeout", type=positive, help="prompt timeout; also the wait limit with --wait (default wait 1800s)")
+    p.add_argument("--timeout", type=positive,
+                   help="prompt timeout; omitted inherits the session timeout; "
+                        "--wait waits effective timeout + 120s cancel grace")
     p.add_argument("--role", choices=ROLES, help="require the session to match this role")
     p.add_argument("--max-resumes", type=resume_limit, metavar="N",
                    help="continue after max_tokens or confirmed terminal timeout/socket error (0..3, default 0; requires --wait)")
