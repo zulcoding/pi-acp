@@ -228,7 +228,7 @@ environment. Nothing credential-shaped belongs in `agents.json` itself.
 Offline, no credentials, fake ACP adapter:
 
 ```bash
-python3 -m unittest discover -v
+python3 run_tests.py -v  # also fails on leaked subprocesses/pipes
 ```
 
 ## Limitations
