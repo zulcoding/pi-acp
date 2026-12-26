@@ -72,13 +72,16 @@ class LoudFail(unittest.TestCase):
         out = io.StringIO()
         c = ACPClient('pi', {'command': [sys.executable, '-c', 'pass']}, out)
         c.start()
-        c.reader.join(timeout=10)
-        rows = [json.loads(l) for l in out.getvalue().splitlines()]
-        self.assertIn('adapter_exit', [r['type'] for r in rows])
-        self.assertTrue(c.reader_closed)
-
-if __name__ == '__main__':
-    unittest.main()
+        try:
+            c.reader.join(timeout=10)
+            rows = [json.loads(l) for l in out.getvalue().splitlines()]
+            self.assertIn('adapter_exit', [r['type'] for r in rows])
+            self.assertTrue(c.reader_closed)
+        finally:
+            rc = c.close()
+        self.assertEqual(rc, 0)
+        self.assertTrue(c.proc.stdin.closed)
+        self.assertTrue(c.proc.stdout.closed)
 
 class DotR1Regressions(unittest.TestCase):
     def test_oversize_single_delta_split_bounded(self):
@@ -98,3 +101,6 @@ class DotR1Regressions(unittest.TestCase):
         import pi_subagent
         with self.assertRaises(pi_subagent.CallError):
             pi_subagent.spawn('astra', 'x', '/tmp', 'ask', 10, 'mutating')
+
+if __name__ == '__main__':
+    unittest.main()

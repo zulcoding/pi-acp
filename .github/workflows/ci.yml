@@ -58,4 +58,6 @@ jobs:
           print('doctor smoke ok:', {k: v['status'] for k, v in checks.items()})
           PY
       - name: Offline test suite (fake ACP adapter, no credentials)
-        run: python3 -m unittest discover -v
+        # -W error::ResourceWarning: leaked subprocesses/pipes fail CI
+        # instead of passing with warnings nobody reads.
+        run: python3 -W error::ResourceWarning -m unittest discover -v
