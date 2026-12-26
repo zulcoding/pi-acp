@@ -408,7 +408,9 @@ class Session:
                     and effective_model == model and effective_thought == thought
                     and self.state.get('permission') in ('deny', 'ask', 'allow')
                     and self.client.permission == self.state['permission']
-                    and not (role == 'astra' and self.state['permission'] == 'allow'))
+                    and not (role == 'astra' and self.state['permission'] == 'allow')
+                    and not (role == 'astra' and self.state['permission'] == 'ask'
+                             and (self.state.get('permission_scope') or 'all') == 'mutating'))
         return dict(role=role, model=effective_model, thought=effective_thought, verified=verified,
                     instance=self.state.get('daemon_instance'))
 
@@ -1156,6 +1158,8 @@ def start_options(a):
         raise ControlRejected('Pi role requires its exact model and thought level', 'lane_blocked')
     if role == 'astra' and a.permission == 'allow':
         raise ControlRejected('Astra review sessions cannot use permission allow', 'lane_blocked')
+    if role == 'astra' and a.permission == 'ask' and getattr(a, 'permission_scope', 'all') == 'mutating':
+        raise ControlRejected('Astra review sessions cannot auto-approve read-only tools', 'lane_blocked')
     return dict(env=env, state=dict(name=a.name, agent=a.agent, cwd=str(cwd), role=role,
                                    model_requested=None if model == 'none' else model,
                                    model_effective=None, permission=a.permission, timeout=a.timeout,

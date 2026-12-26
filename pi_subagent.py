@@ -120,6 +120,7 @@ def compact(state):
         "stale": state.get("stale", False),
         "role": state.get("role"),
         "permission": state.get("permission"),
+        "permission_scope": state.get("permission_scope") or "all",
         "lane_verified": lane.get("verified"),
         "lane_instance": lane.get("instance", state.get("daemon_instance")),
         "model": lane.get("model", audit.get("effective")),
@@ -155,7 +156,9 @@ def verify_lane(state, role=None, instance=None):
             and info["model"] == state.get("model_effective") == preset["model"]
             and info["model_verified"] is True and info["thought_level"] == preset["thought"]
             and info["thought_verified"] is True and info["permission"] in ("deny", "ask", "allow")
-            and not (role == "astra" and info["permission"] == "allow")):
+            and not (role == "astra" and info["permission"] == "allow")
+            and not (role == "astra" and info["permission"] == "ask"
+                     and info["permission_scope"] == "mutating")):
         raise CallError("Pi subagent lane verification failed; no prompt sent", error_class="lane_blocked", session=info)
     return info
 
@@ -167,6 +170,9 @@ def close_spawned(name, instance):
 def spawn(role, name, cwd, permission, timeout, permission_scope='all'):
     if role == "astra" and permission == "allow":
         raise CallError("Astra review sessions cannot use --permission allow", error_class="lane_blocked")
+    if role == "astra" and permission == "ask" and permission_scope == "mutating":
+        raise CallError("Astra review sessions cannot auto-approve read-only tools "
+                        "(--permission ask --permission-scope mutating)", error_class="lane_blocked")
     preset = ROLES[role]
     state = call(
         "start", "pi", "--name", name, "--cwd", cwd,

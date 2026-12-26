@@ -464,17 +464,30 @@ class ACPClient:
                 self._flush_coalesce_locked()
                 self._emit_locked(kind, data)
                 return
-            buf = getattr(self, '_coalesce', None)
-            if buf is not None and buf[0] == kind:
-                buf[1]['content']['text'] += text
-                buf[2] += 1
-                buf[3] += len(text.encode())
-                if buf[2] >= COALESCE_MAX_CHUNKS or buf[3] >= COALESCE_MAX_BYTES:
-                    self._flush_coalesce_locked()
-                return
-            self._flush_coalesce_locked()
-            import copy
-            self._coalesce = [kind, copy.deepcopy(data), 1, len(text.encode())]
+            # Split oversize deltas at codepoint boundaries so no buffered
+            # frame ever exceeds the byte bound; order/reassembly preserved.
+            pieces = []
+            rest = text
+            while len(rest.encode()) > COALESCE_MAX_BYTES:
+                cut = rest.encode()[:COALESCE_MAX_BYTES].decode('utf-8', 'ignore')
+                pieces.append(cut)
+                rest = rest[len(cut):]
+            pieces.append(rest)
+            for piece in pieces:
+                buf = getattr(self, '_coalesce', None)
+                size = len(piece.encode())
+                if buf is not None and buf[0] == kind and buf[3] + size <= COALESCE_MAX_BYTES and buf[2] < COALESCE_MAX_CHUNKS:
+                    buf[1]['content']['text'] += piece
+                    buf[2] += 1
+                    buf[3] += size
+                    if buf[2] >= COALESCE_MAX_CHUNKS or buf[3] >= COALESCE_MAX_BYTES:
+                        self._flush_coalesce_locked()
+                    continue
+                self._flush_coalesce_locked()
+                import copy
+                piece_data = copy.deepcopy(data)
+                piece_data['content']['text'] = piece
+                self._coalesce = [kind, piece_data, 1, size]
 
     def _handle_notification(self, msg):
         method, params = msg['method'], msg.get('params', {})
@@ -539,6 +552,8 @@ class ACPClient:
                      and self._prompt_accepts_permission_locked() and rid is not None)
             tc0 = params.get('toolCall')
             tool_kind = tc0.get('kind') if isinstance(tc0, dict) else None
+            if not isinstance(tool_kind, str):
+                tool_kind = None  # malformed kind = unknown = ask/deny, never crash
             readonly = tool_kind in READONLY_TOOL_KINDS
             if (self.permission == 'ask' and valid and self.prompt_scope and options
                     and len(self.pending_permissions) < 32

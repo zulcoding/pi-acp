@@ -79,3 +79,22 @@ class LoudFail(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+class DotR1Regressions(unittest.TestCase):
+    def test_oversize_single_delta_split_bounded(self):
+        c, out = client()
+        c._emit('message', dict(content=dict(type='text', text='é' * 6000)))  # 12000 bytes
+        c.flush_events()
+        rows = [json.loads(l) for l in out.getvalue().splitlines()]
+        self.assertTrue(all(len(r['data']['content']['text'].encode()) <= 8192 for r in rows))
+        self.assertEqual(''.join(r['data']['content']['text'] for r in rows), 'é' * 6000)
+
+    def test_malformed_kind_asks_not_crashes(self):
+        c, _ = client()
+        c._handle_agent_request(perm_req(1, ['read']))
+        self.assertEqual(len(c.pending_permissions), 1)
+
+    def test_astra_ask_mutating_rejected_wrapper(self):
+        import pi_subagent
+        with self.assertRaises(pi_subagent.CallError):
+            pi_subagent.spawn('astra', 'x', '/tmp', 'ask', 10, 'mutating')
