@@ -272,19 +272,27 @@ class DoctorTests(unittest.TestCase):
         self.assertIn('PI_ACP_ASTRA_THOUGHT', lanes['detail'])
         self.assertNotIn('not-a-thought-level', lanes['detail'])
 
-    def test_malformed_provider_qualified_models_fail(self):
-        # Doctor must not pass a shape spawn (raw-value, fail-closed) can
-        # never match, and must not echo the configured value.
-        for model in (' provider/secret-model ', 'secret-provider/', '/secret-model',
-                      'provider//secret-model', 'provider/secret model', 'secret provider/model'):
+    def test_empty_or_trimmed_models_fail(self):
+        # Spawn compares the raw pin against the adapter's report.
+        for model in ('', ' \t', ' secret-model', 'secret-model ', ' secret-provider/model',
+                      'provider/secret-model ', '/secret-model', ' /secret-model',
+                      'secret-provider /model', 'secret-provider/', 'secret-provider/  ',
+                      'provider/ secret-model', 'provider/\ufeffsecret-model'):
             with self.subTest(model=model):
                 cli.ROLES['sol']['model'] = model
                 lanes = self.run_doctor(expected_exit=1)['lane_config']
                 self.assertEqual(lanes['status'], 'fail')
                 self.assertIn('PI_ACP_SOL_MODEL', lanes['detail'])
-                self.assertNotIn('secret', lanes['detail'])
-        cli.ROLES['sol']['model'] = 'provider/org/model'
-        self.assertEqual(self.run_doctor(expected_exit=0)['lane_config']['status'], 'pass')
+                self.assertNotIn('secret', json.dumps(lanes))
+
+    def test_qualified_models_can_have_internal_whitespace_and_extra_slashes(self):
+        for model in ('provider/org/model', 'fixture/alias with space', 'fixture//org/model',
+                      'fixture/org/model/', 'my provider/model', 'fixture/\u0085edge\u0085'):
+            with self.subTest(model=model):
+                cli.ROLES['sol']['model'] = model
+                lanes = self.run_doctor()['lane_config']
+                self.assertEqual(lanes['status'], 'pass')
+                self.assertNotIn(model, lanes['detail'])
 
     def test_python_below_minimum_fails(self):
         with patch.object(sys, 'version_info', (3, 9, 18)):

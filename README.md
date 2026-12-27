@@ -72,12 +72,14 @@ with `/` are checked as paths. If the adapter is found only in the repo it
 warns (installed, not yet discoverable by spawn): follow the
 effective-PATH remediation before spawning. A lane model without a
 `provider/` prefix warns: set `PI_ACP_*_MODEL` to a provider/model ID you
-configured in Pi. A model with whitespace or an empty provider/model
-segment fails, matching spawn's raw-value verification. Doctor doesn't
-install, start a session, or verify that Pi exposes the model/thought or
-that provider credentials work — spawn verifies model/thought fail-closed
-before any prompt. It prints JSON and exits 1 if
-any check fails, or 0 if none fail (warnings are allowed).
+configured in Pi. Doctor splits at the first `/`: the provider and model
+must both be non-empty, with no whitespace the adapter would trim from
+their edges. Internal whitespace in either part and additional slashes in
+the model ID are allowed. An empty or padded bare ID also fails. Doctor
+doesn't install, start a session, or verify that Pi exposes the model/thought
+or that provider credentials work — spawn verifies model/thought fail-closed
+before any prompt. It prints JSON and exits 1 if any check fails, or 0 if
+none fail (warnings are allowed).
 
 Example (other checks omitted):
 

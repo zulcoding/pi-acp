@@ -569,23 +569,25 @@ def doctor_session_dir():
 
 
 DOCTOR_THOUGHTS = ('minimal', 'low', 'medium', 'high', 'xhigh', 'max')
+# ECMAScript String.trim() characters, as used by the adapter when reporting model IDs.
+PI_ACP_TRIM_CHARS = (' \t\n\v\f\r\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005'
+                     '\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff')
 
 
 def doctor_lanes():
     problems, unqualified = [], []
     for role, config in ROLES.items():
         prefix = f'PI_ACP_{role.upper()}'
-        model = config['model']
-        if not model.strip():
+        # The adapter trims provider and model separately before joining them;
+        # further slashes belong to the model ID. Spawn compares the raw pin.
+        parts = config['model'].split('/', 1)
+        trimmed = [part.strip(PI_ACP_TRIM_CHARS) for part in parts]
+        if trimmed == ['']:
             problems.append(f'{prefix}_MODEL must be non-empty.')
-        elif model != model.strip() or any(ch.isspace() for ch in model) or (
-                '/' in model and not all(model.split('/'))):
-            # Spawn verifies the raw value fail-closed, so doctor must not
-            # pass a shape spawn can never match: surrounding/internal
-            # whitespace, or an empty provider/model segment.
-            problems.append(f'{prefix}_MODEL must be a provider/model ID without whitespace '
-                            'or empty segments.')
-        elif '/' not in model:
+        elif '' in trimmed or parts != trimmed:
+            problems.append(f'{prefix}_MODEL must have a non-empty model and, if qualified, '
+                            'a non-empty provider; neither may have surrounding whitespace.')
+        elif len(parts) == 1:
             # Pi model IDs are provider/model; a bare default almost
             # certainly has no provider configured behind it yet.
             unqualified.append(f'{prefix}_MODEL')
