@@ -569,16 +569,33 @@ def doctor_session_dir():
 
 
 DOCTOR_THOUGHTS = ('minimal', 'low', 'medium', 'high', 'xhigh', 'max')
+# ECMAScript String.trim() characters, as used by the adapter when reporting model IDs.
+PI_ACP_TRIM_CHARS = (' \t\n\v\f\r\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005'
+                     '\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff')
+
+
+def has_model_boundary(model):
+    # Either part can contain slashes. The caller checks the outer edges;
+    # here we only need an interior slash with no adjacent trim characters.
+    return any(char == '/' and 0 < i < len(model) - 1
+               and model[i - 1] not in PI_ACP_TRIM_CHARS
+               and model[i + 1] not in PI_ACP_TRIM_CHARS
+               for i, char in enumerate(model))
 
 
 def doctor_lanes():
     problems, unqualified = [], []
     for role, config in ROLES.items():
         prefix = f'PI_ACP_{role.upper()}'
-        model = config['model'].strip()
-        if not model:
+        model = config['model']
+        trimmed = model.strip(PI_ACP_TRIM_CHARS)
+        qualified = '/' in model
+        if not trimmed:
             problems.append(f'{prefix}_MODEL must be non-empty.')
-        elif '/' not in model:
+        elif model != trimmed or (qualified and not has_model_boundary(model)):
+            problems.append(f'{prefix}_MODEL must have a non-empty model and, if qualified, '
+                            'a non-empty provider; neither may have surrounding whitespace.')
+        elif not qualified:
             # Pi model IDs are provider/model; a bare default almost
             # certainly has no provider configured behind it yet.
             unqualified.append(f'{prefix}_MODEL')

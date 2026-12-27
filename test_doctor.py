@@ -272,6 +272,30 @@ class DoctorTests(unittest.TestCase):
         self.assertIn('PI_ACP_ASTRA_THOUGHT', lanes['detail'])
         self.assertNotIn('not-a-thought-level', lanes['detail'])
 
+    def test_empty_or_trimmed_models_fail(self):
+        # Spawn compares the raw pin against the adapter's report.
+        for model in ('', ' \t', ' secret-model', 'secret-model ', ' secret-provider/model',
+                      'provider/secret-model ', '/secret-model', ' /secret-model',
+                      'secret-provider /model', 'secret-provider/', 'secret-provider/  ',
+                      'provider/ secret-model', 'provider/\ufeffsecret-model', 'a/ /b', 'a / /b',
+                      ' secret-provider/org/model', 'secret-provider/org/model '):
+            with self.subTest(model=model):
+                cli.ROLES['sol']['model'] = model
+                lanes = self.run_doctor(expected_exit=1)['lane_config']
+                self.assertEqual(lanes['status'], 'fail')
+                self.assertIn('PI_ACP_SOL_MODEL', lanes['detail'])
+                self.assertNotIn('secret', json.dumps(lanes))
+
+    def test_qualified_models_pass_if_any_boundary_is_valid(self):
+        for model in ('provider/org/model', 'fixture/alias with space', 'fixture//org/model',
+                      'fixture/org/model/', 'my provider/model', 'fixture/\u0085edge\u0085',
+                      'fixture /nested/model', 'a/ b/c', 'a/b /c', '/a/b', 'a//b'):
+            with self.subTest(model=model):
+                cli.ROLES['sol']['model'] = model
+                lanes = self.run_doctor()['lane_config']
+                self.assertEqual(lanes['status'], 'pass')
+                self.assertNotIn(model, lanes['detail'])
+
     def test_python_below_minimum_fails(self):
         with patch.object(sys, 'version_info', (3, 9, 18)):
             self.assertEqual(self.run_doctor(expected_exit=1)['python']['status'], 'fail')
