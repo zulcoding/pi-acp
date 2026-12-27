@@ -277,7 +277,8 @@ class DoctorTests(unittest.TestCase):
         for model in ('', ' \t', ' secret-model', 'secret-model ', ' secret-provider/model',
                       'provider/secret-model ', '/secret-model', ' /secret-model',
                       'secret-provider /model', 'secret-provider/', 'secret-provider/  ',
-                      'provider/ secret-model', 'provider/\ufeffsecret-model'):
+                      'provider/ secret-model', 'provider/\ufeffsecret-model', 'a/ /b', 'a / /b',
+                      ' secret-provider/org/model', 'secret-provider/org/model '):
             with self.subTest(model=model):
                 cli.ROLES['sol']['model'] = model
                 lanes = self.run_doctor(expected_exit=1)['lane_config']
@@ -285,9 +286,10 @@ class DoctorTests(unittest.TestCase):
                 self.assertIn('PI_ACP_SOL_MODEL', lanes['detail'])
                 self.assertNotIn('secret', json.dumps(lanes))
 
-    def test_qualified_models_can_have_internal_whitespace_and_extra_slashes(self):
+    def test_qualified_models_pass_if_any_boundary_is_valid(self):
         for model in ('provider/org/model', 'fixture/alias with space', 'fixture//org/model',
-                      'fixture/org/model/', 'my provider/model', 'fixture/\u0085edge\u0085'):
+                      'fixture/org/model/', 'my provider/model', 'fixture/\u0085edge\u0085',
+                      'fixture /nested/model', 'a/ b/c', 'a/b /c', '/a/b', 'a//b'):
             with self.subTest(model=model):
                 cli.ROLES['sol']['model'] = model
                 lanes = self.run_doctor()['lane_config']
