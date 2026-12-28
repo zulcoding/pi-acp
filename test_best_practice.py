@@ -1,4 +1,6 @@
-import io, json, unittest
+import io, json, re, unittest
+from pathlib import Path
+
 from acp import redact_secrets, ACPClient
 
 class TestRedact(unittest.TestCase):
@@ -19,8 +21,6 @@ class TestRedact(unittest.TestCase):
         self.assertIn('[redacted]', line)
 class TestCiWorkflowHardening(unittest.TestCase):
     def test_actions_pinned_permissions_readonly_doctor_unmasked(self):
-        import re
-        from pathlib import Path
         workflow = (Path(__file__).resolve().parent / '.github' / 'workflows' / 'ci.yml').read_text(encoding='utf-8')
         uses = re.findall(r'uses:\s*(\S+)', workflow)
         self.assertTrue(uses)
@@ -29,6 +29,41 @@ class TestCiWorkflowHardening(unittest.TestCase):
         self.assertIn('permissions:\n  contents: read', workflow)
         self.assertNotIn('|| true', workflow)
         self.assertIn('DOCTOR_EXIT', workflow)
+
+
+class TestSkillDocumentation(unittest.TestCase):
+    def setUp(self):
+        text = Path(__file__).with_name('SKILL.md').read_text(encoding='utf-8')
+        self.skill = ' '.join(text.replace('`', '').lower().split())
+
+    def test_continuation_requires_terminal_proof(self):
+        self.assertIn('terminal_proof of prompt_response or cancel_ack', self.skill)
+        self.assertIn(
+            'neither uncertain nor transport_closed allows same-session continuation',
+            self.skill,
+        )
+
+    def test_mutating_permission_scope(self):
+        self.assertIn('--permission-scope all|mutating', self.skill)
+        rule = re.search(r'mutating auto-approves ([^.]+?)\basks\b ([^.]+)', self.skill)
+        self.assertIsNotNone(rule, 'mutating scope must distinguish auto-approval from asking')
+        approved, reviewed = rule.groups()
+        for kind in ('read', 'search', 'fetch', 'think'):
+            self.assertRegex(approved, rf'\b{kind}\b')
+        for kind in ('edit', 'delete', 'move', 'execute', 'other', 'unrecognized'):
+            self.assertNotRegex(approved, rf'\b{kind}\b')
+            self.assertRegex(reviewed, rf'\b{kind}\b')
+        self.assertIn('fail-closed', reviewed)
+
+    def test_send_wait_includes_cancel_grace(self):
+        self.assertIn('send --wait waits the effective prompt timeout + 120s', self.skill)
+
+    def test_permission_token_preserves_leading_dash(self):
+        self.assertRegex(
+            self.skill,
+            r'--token=<token> with acp_session\.py permission\b[^.]*'
+            r'\bleading - is parsed as part of the token\.',
+        )
 
 
 if __name__ == '__main__':
