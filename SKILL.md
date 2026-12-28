@@ -32,12 +32,25 @@ python3 $S run astra --name <project>-astra-<pr>  --cwd /path/repo --file review
 python3 $S spawn sol --name <name> --cwd /path/repo --permission allow
 python3 $S send <name> --file brief.md --wait
 python3 $S send <name> --prompt "<delta only>" --wait
+python3 $S wait <name> --turn <turn_id>    # retrieve a queued turn, sends nothing
+python3 $S cancel <name> --turn <turn_id>  # cancel only the running turn
 python3 $S status <name>
 python3 $S close <name>
 ```
 
 Rules:
 
+- A send without `--wait` queues the turn and prints its `turn_id`;
+  retrieve the result with `wait <name> --turn <turn_id>`, which sends
+  no prompt. If the waiting client died, `wait` the same turn instead
+  of resending — a resend queues a duplicate turn. `send --role
+  sol|astra` requires the session to match that lane role.
+- `cancel <name> --turn <turn_id>` cancels only the running turn and
+  leaves queued prompts alone (a `--turn` naming a queued or finished
+  turn is rejected); plain `cancel <name>` also marks queued
+  turns `skipped`. Neither closes the session. `run --close` closes its
+  session when the turn finishes, even if send or wait fails; without
+  it the session stays open for delta follow-ups.
 - On spawn failure, use `doctor` to check local prerequisites, adapter
   resolution, session directory permissions, and lane settings. Read the
   JSON diagnostics and follow any remediation; it doesn't start a session

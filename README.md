@@ -16,7 +16,7 @@ follow-ups send only the delta instead of replaying full context.
 | File | What it is |
 |---|---|
 | `pi_subagent.py` | Setup check (`doctor`) and lane wrapper (`run`, `spawn`, `send`, `wait`, `status`, `close`, `cancel`) for the pinned `sol` and `astra` lanes. JSON output. |
-| `acp_session.py` | Persistent session daemon + CLI (`start`, `send`, `steer`, `status`, `events`, `cancel`, `close`, `resume`, `wait`, `permission`, `list`). Unix only. |
+| `acp_session.py` | Persistent session daemon + CLI (`start`, `send`/`steer`, `status`, `events`, `cancel`/`interrupt`, `close`, `resume`, `wait`, `permission`, `list`). Unix only. |
 | `acp.py` | One-turn ACP client over NDJSON; also the shared protocol/redaction layer. |
 | `agents.json` | Adapter registry (command + env per agent). Override with `ACP_AGENTS_JSON`. |
 | `SKILL.md` | Agent-facing usage notes (drop into your harness's skill dir). |
@@ -109,6 +109,25 @@ python3 pi_subagent.py send myproj-sol-1 --prompt "<delta only>" --wait
 python3 pi_subagent.py status myproj-sol-1   # model/thought verified, context used/size
 python3 pi_subagent.py close myproj-sol-1
 ```
+
+Retrieving or stopping a turn without resending the prompt:
+
+```bash
+python3 pi_subagent.py send myproj-sol-1 --file brief.md          # queues, prints turn_id
+python3 pi_subagent.py wait myproj-sol-1 --turn <turn_id>         # retrieve that turn's result
+python3 pi_subagent.py cancel myproj-sol-1 --turn <turn_id>       # cancel only the running turn
+python3 pi_subagent.py cancel myproj-sol-1                        # cancel current, skip queued
+```
+
+`wait --turn` never sends a prompt: use it after a send without `--wait`,
+or when the waiting client died, instead of resending (a resend queues a
+duplicate turn). `send --role sol|astra` additionally requires the session
+to match that lane role. `cancel --turn` targets only the running turn and
+leaves queued prompts alone (a `--turn` naming a queued or finished turn
+is rejected); plain `cancel` also marks queued turns
+`skipped`. Neither form closes the session — `close` does. `run --close`
+closes its session when the turn finishes, even if send or wait fails;
+without it the session stays open for delta follow-ups.
 
 Lower level, without lane pinning:
 

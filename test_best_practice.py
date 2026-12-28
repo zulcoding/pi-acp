@@ -76,6 +76,29 @@ class TestSkillDocumentation(unittest.TestCase):
     def test_send_wait_includes_cancel_grace(self):
         self.assertIn('send --wait waits the effective prompt timeout + 120s', self.skill)
 
+    def test_wait_retrieves_without_resending(self):
+        self.assertIn('wait <name> --turn <turn_id>', self.skill)
+        self.assertIn('which sends no prompt', self.skill)
+        self.assertIn('a resend queues a duplicate turn', self.skill)
+        self.assertIn('send --role sol|astra', self.skill)
+
+    def test_cancel_and_run_close_semantics(self):
+        self.assertIn('cancel <name> --turn <turn_id>', self.skill)
+        self.assertIn('leaves queued prompts alone', self.skill)
+        self.assertIn('naming a queued or finished turn is rejected', self.skill)
+        self.assertIn('plain cancel <name> also marks queued turns skipped', self.skill)
+        self.assertIn('neither closes the session', self.skill)
+        self.assertIn('run --close closes its session', self.skill)
+        self.assertIn('even if send or wait fails', self.skill)
+
+    def test_readme_documents_aliases_and_lifecycle(self):
+        text = Path(__file__).with_name('README.md').read_text(encoding='utf-8')
+        readme = ' '.join(text.replace('`', '').lower().split())
+        self.assertIn('send/steer', readme)
+        self.assertIn('cancel/interrupt', readme)
+        self.assertIn('wait --turn never sends a prompt', readme)
+        self.assertIn('run --close', readme)
+
     def test_permission_token_preserves_leading_dash(self):
         self.assertRegex(
             self.skill,
