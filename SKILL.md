@@ -49,7 +49,14 @@ Rules:
   develop work in a scoped repo/worktree. `astra` refuses `allow`.
   `deny` (the default) auto-denies requests. `ask` lets a monitor approve
   or deny with single-use tokens (timeout denies) and is not read-only.
-  Pass `--token=<token>` to `acp_session.py permission`, including the `=`.
+  Use `--token=<token>` with `acp_session.py permission` so a leading `-`
+  is parsed as part of the token.
+- `--permission-scope all|mutating` (default `all`) only affects `ask`.
+  `mutating` auto-approves `read`, `search`, `fetch`, and `think`, and asks
+  for `edit`, `delete`, `move`, `execute`, `other`, and unrecognized kinds
+  (fail-closed). The `astra` lane rejects
+  `--permission ask --permission-scope mutating` with `lane_blocked`.
+  `deny` and `allow` are unchanged by scope.
 - Permission modes only govern ACP `session/request_permission` requests
   the adapter sends. Pi and the adapter run as your user; no mode is a
   sandbox or gates actions the adapter does not ask about. Use OS or
@@ -59,18 +66,32 @@ Rules:
   Never switch lanes mid-task.
 - Lane context caps at 272k tokens; on `context_blocked`, start a fresh
   session with a compacted brief instead of forcing the send.
+- `send --timeout` sets the prompt timeout; if omitted, the turn inherits
+  the session timeout. `send --wait` waits the effective prompt timeout +
+  120s cancel grace. Standalone `wait --timeout` is unchanged.
 - `run` and `send --wait` accept `--max-resumes N` (0–3, default 0).
   A positive limit requires `daemon_capabilities.cancel_intent_tracking_runtime: true`
   in live daemon status. The legacy `cancel_intent_tracking` flag is not accepted.
   Close an older daemon first, then use `acp_session.py resume <name>` with
   the updated code if the adapter supports `loadSession`; otherwise use
   `pi_subagent.py spawn` with a fresh name (`close` keeps the saved state).
-  Only a clean `max_tokens` stop triggers a new delta prompt in the same
-  session. It tells the model to verify state and not repeat completed
-  actions. Lane and context checks still apply. Timeout can leave side
-  effects uncertain; cancellation, refusal, failures, context/lane blocks
-  and `max_turn_requests` never trigger a continuation. A recorded
-  cancel request blocks auto-resume even if the adapter reports `max_tokens`.
+  A clean `max_tokens` stop can trigger a delta prompt to verify state and
+  not repeat completed actions. Lane and context checks still apply.
+  On prompt timeout or a socket-class adapter error, partial output is
+  checkpointed and queued turns are skipped. An automatic recovery prompt
+  requires a positive `--max-resumes` and `terminal_proof` of
+  `prompt_response` or `cancel_ack` for that prompt. The recovery prompt
+  asks the model to verify state and report uncertain effects rather than
+  replay actions.
+  `terminal_proof: uncertain` stops the client and session from accepting
+  prompts. Neither `uncertain` nor `transport_closed` allows same-session
+  continuation. After confirming adapter cleanup, explicitly use
+  `acp_session.py resume <name>` if the adapter supports `loadSession`.
+  This loads history without replaying the failed prompt or its queue;
+  inspect side effects before sending anything new.
+  Cancellation (including `cancel_requested: true` on failed or `max_tokens`
+  turns), refusal, context/lane blocks, and `max_turn_requests` never
+  auto-resume.
 - Each continuation is a separate turn with its own timeout, not a
   provider resumption token. Prior output re-enters context as billable
   input (subject to provider caching/pricing), so the feature defaults off.
