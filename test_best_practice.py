@@ -28,6 +28,13 @@ class TestCiWorkflowHardening(unittest.TestCase):
             self.assertRegex(action, r'^[\w.-]+/[\w.-]+@[0-9a-f]{40}$', action)
         self.assertIn('permissions:\n  contents: read', workflow)
         self.assertNotIn('|| true', workflow)
+        # README promises Python 3.10+: keep the floor in the base matrix
+        # and a current release covered (ubuntu-only include, macOS scarce).
+        self.assertIn('python-version: ["3.10", "3.12"]', workflow)
+        self.assertRegex(
+            workflow,
+            r'include:\s*\n\s*- os: ubuntu-latest\s*\n\s*python-version: "3\.13"',
+        )
         self.assertIn('DOCTOR_EXIT', workflow)
 
 
