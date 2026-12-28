@@ -213,8 +213,9 @@ Omitting `--max-resumes` or setting it to `0` adds no continuation metadata.
   `all`): with `--permission ask`, `mutating` auto-approves read-only
   tool kinds (`read`/`search`/`fetch`/`think`) and asks the monitor
   only for mutating or unknown kinds (`edit`/`delete`/`move`/
-  `execute`/`other`/unrecognized, fail-closed). `deny` and `allow`
-  semantics are unchanged by scope.
+  `execute`/`other`/unrecognized, fail-closed). The `astra` lane rejects
+  `--permission ask --permission-scope mutating` with `lane_blocked`.
+  `deny` and `allow` semantics are unchanged by scope.
 - **Event log coalescing + loud adapter failure:** contiguous
   message/thought text deltas are merged into bounded event frames
   (32 chunks / 8 KiB, order preserved, flushed before any other

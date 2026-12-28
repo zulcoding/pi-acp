@@ -54,7 +54,9 @@ Rules:
 - `--permission-scope all|mutating` (default `all`) only affects `ask`.
   `mutating` auto-approves `read`, `search`, `fetch`, and `think`, and asks
   for `edit`, `delete`, `move`, `execute`, `other`, and unrecognized kinds
-  (fail-closed). `deny` and `allow` are unchanged.
+  (fail-closed). The `astra` lane rejects
+  `--permission ask --permission-scope mutating` with `lane_blocked`.
+  `deny` and `allow` are unchanged by scope.
 - Permission modes only govern ACP `session/request_permission` requests
   the adapter sends. Pi and the adapter run as your user; no mode is a
   sandbox or gates actions the adapter does not ask about. Use OS or

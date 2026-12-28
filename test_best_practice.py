@@ -43,6 +43,13 @@ class TestSkillDocumentation(unittest.TestCase):
             self.skill,
         )
 
+    def test_terminal_error_recovery_requires_explicit_resume(self):
+        self.assertIn(
+            'after confirming adapter cleanup, explicitly use acp_session.py resume <name>',
+            self.skill,
+        )
+        self.assertIn('without replaying the failed prompt or its queue', self.skill)
+
     def test_mutating_permission_scope(self):
         self.assertIn('--permission-scope all|mutating', self.skill)
         rule = re.search(r'mutating auto-approves ([^.]+?)\basks\b ([^.]+)', self.skill)
@@ -54,6 +61,10 @@ class TestSkillDocumentation(unittest.TestCase):
             self.assertNotRegex(approved, rf'\b{kind}\b')
             self.assertRegex(reviewed, rf'\b{kind}\b')
         self.assertIn('fail-closed', reviewed)
+        self.assertIn(
+            'astra lane rejects --permission ask --permission-scope mutating with lane_blocked',
+            self.skill,
+        )
 
     def test_send_wait_includes_cancel_grace(self):
         self.assertIn('send --wait waits the effective prompt timeout + 120s', self.skill)
