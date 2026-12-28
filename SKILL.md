@@ -46,7 +46,8 @@ Rules:
   of resending — a resend queues a duplicate turn. `send --role
   sol|astra` requires the session to match that lane role.
 - `cancel <name> --turn <turn_id>` cancels only the running turn and
-  leaves queued prompts alone; plain `cancel <name>` also marks queued
+  leaves queued prompts alone (a `--turn` naming a queued or finished
+  turn is rejected); plain `cancel <name>` also marks queued
   turns `skipped`. Neither closes the session. `run --close` closes its
   session when the turn finishes, even if send or wait fails; without
   it the session stays open for delta follow-ups.

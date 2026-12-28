@@ -123,7 +123,8 @@ python3 pi_subagent.py cancel myproj-sol-1                        # cancel curre
 or when the waiting client died, instead of resending (a resend queues a
 duplicate turn). `send --role sol|astra` additionally requires the session
 to match that lane role. `cancel --turn` targets only the running turn and
-leaves queued prompts alone; plain `cancel` also marks queued turns
+leaves queued prompts alone (a `--turn` naming a queued or finished turn
+is rejected); plain `cancel` also marks queued turns
 `skipped`. Neither form closes the session — `close` does. `run --close`
 closes its session when the turn finishes, even if send or wait fails;
 without it the session stays open for delta follow-ups.

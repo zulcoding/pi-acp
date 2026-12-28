@@ -85,6 +85,7 @@ class TestSkillDocumentation(unittest.TestCase):
     def test_cancel_and_run_close_semantics(self):
         self.assertIn('cancel <name> --turn <turn_id>', self.skill)
         self.assertIn('leaves queued prompts alone', self.skill)
+        self.assertIn('naming a queued or finished turn is rejected', self.skill)
         self.assertIn('plain cancel <name> also marks queued turns skipped', self.skill)
         self.assertIn('neither closes the session', self.skill)
         self.assertIn('run --close closes its session', self.skill)
