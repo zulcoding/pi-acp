@@ -162,6 +162,46 @@ class AcpSessionAliases(unittest.TestCase):
         self.assertEqual(calls, [dict(action='cancel', actor='local-cli',
                                       turn_id='T1')])
 
+    def cli(self, argv, control_result):
+        """Run acp_session.main() so argv goes through the real parser.
+
+        Direct dispatch() calls cannot catch a removed CLI alias: the
+        parser would reject `interrupt`/`steer` before dispatch runs.
+        """
+        calls = []
+
+        def fake_control(path, **kwargs):
+            calls.append(kwargs)
+            return dict(control_result)
+
+        with patch('sys.argv', ['acp_session.py', *argv]), \
+                patch.object(acp_session, 'session_dir',
+                             return_value=Path('/nonexistent/task')), \
+                patch.object(acp_session, 'control',
+                             side_effect=fake_control), \
+                redirect_stdout(io.StringIO()) as output:
+            code = acp_session.main()
+        return code, json.loads(output.getvalue()), calls
+
+    def test_interrupt_alias_via_cli_parser(self):
+        code, out, calls = self.cli(
+            ['interrupt', 'task', '--turn', 'T1'],
+            dict(cancel_sent=True, skipped=0))
+        self.assertEqual(code, 0)
+        self.assertTrue(out['cancel_sent'])
+        self.assertEqual(calls, [dict(action='cancel', actor='local-cli',
+                                      turn_id='T1')])
+
+    def test_steer_alias_via_cli_parser(self):
+        code, out, calls = self.cli(
+            ['steer', 'task', '--prompt', 'next'],
+            dict(status='queued', turn_id='T2', timeout=900))
+        self.assertEqual(code, 0)
+        self.assertEqual(out['turn_id'], 'T2')
+        self.assertIn('queued-next-turn', out['note'])
+        self.assertEqual(calls[0]['action'], 'send')
+        self.assertEqual(calls[0]['mode'], 'queue')
+
     def test_steer_alias_dispatches_to_queued_send(self):
         code, out, calls = self.dispatch(
             SimpleNamespace(cmd='steer', name='task', mode='queue',
