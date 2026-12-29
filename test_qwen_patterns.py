@@ -87,5 +87,16 @@ class ContextAdvisoryTests(unittest.TestCase):
         self.assertEqual(session["context_advisory"], "compact_or_fresh_session")
 
 
+    def test_no_usage_turn_nulls_advisory(self):
+        # Astra pi-acp17 P2: unmeasured latest turn must not retain stale ok.
+        state = {"permission": "deny", "permission_scope": "all",
+                 "last_usage": {"after": {"used": 1000, "size": 272000}},
+                 "last_turn_usage": {"fresh_this_turn": False}}
+        info = m.compact(state)
+        self.assertIsNone(info["context_remaining"])
+        self.assertIsNone(info["context_advisory"])
+        self.assertIsNone(info["context_used"])
+
+
 if __name__ == "__main__":
     unittest.main()
