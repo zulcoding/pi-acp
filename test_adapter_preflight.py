@@ -1,5 +1,6 @@
 import os
 import stat
+import sys
 import tempfile
 import unittest
 
@@ -22,8 +23,9 @@ class AdapterPreflightTests(unittest.TestCase):
             os.unlink(path)
 
     def test_executable_path_and_path_lookup_pass(self):
-        preflight_adapter_command({'command': ['/bin/true']}, {})
-        preflight_adapter_command({'command': ['true']}, {'PATH': '/bin:/usr/bin'})
+        preflight_adapter_command({'command': [sys.executable]}, {})
+        preflight_adapter_command({'command': [os.path.basename(sys.executable)]},
+                                  {'PATH': os.path.dirname(sys.executable)})
 
     def test_missing_name_on_path_fails(self):
         with self.assertRaisesRegex(RuntimeError, 'not on PATH.*run doctor'):
