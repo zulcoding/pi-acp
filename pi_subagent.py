@@ -216,18 +216,30 @@ def compact(state):
     }
 
 
+def invalid_checkpoint_field(state):
+    """First nested field compact() cannot safely read, or None.
+
+    Malformed checkpoints must fail closed structured, never crash compact()
+    (which, post-resume, would skip cleanup and leave a daemon running).
+    """
+    usage = state.get("last_usage")
+    for field, value in (("model_audit", state.get("model_audit")),
+                         ("lane", state.get("lane")), ("last_usage", usage),
+                         ("last_usage.after", usage.get("after") if isinstance(usage, dict) else None)):
+        if value is not None and not isinstance(value, dict):
+            return field
+    return None
+
+
 def list_sessions(role=None):
     rows = _call_json("list", timeout=120)
     if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
         raise CallError("ACP list returned no valid JSON array of session objects")
     # Validate all checkpoints before role filtering; never echo their contents.
     for index, row in enumerate(rows, 1):
-        usage = row.get("last_usage")
-        for field, value in (("model_audit", row.get("model_audit")),
-                             ("lane", row.get("lane")), ("last_usage", usage),
-                             ("last_usage.after", usage.get("after") if isinstance(usage, dict) else None)):
-            if value is not None and not isinstance(value, dict):
-                raise CallError(f"ACP list row {index} has invalid {field}; expected an object or null")
+        field = invalid_checkpoint_field(row)
+        if field:
+            raise CallError(f"ACP list row {index} has invalid {field}; expected an object or null")
     sessions = [compact(row) for row in rows if role is None or row.get("role") == role]
     return {"ok": True, "count": len(sessions), "sessions": sessions}
 
@@ -292,13 +304,18 @@ def resume_session(name, role=None, timeout=DEFAULT_WAIT):
     daemon starts, and the resumed daemon must re-verify like spawn().
     """
     state = call("status", name)
+    field = invalid_checkpoint_field(state)
+    if field:
+        raise CallError(f"saved session has invalid {field}; expected an object or null; "
+                        "not resumed", error_class="lane_blocked")
     saved_role = state.get("role")
     preset = ROLES.get(saved_role)
     permission = state.get("permission")
-    scope = state.get("permission_scope") or "all"
+    scope = state.get("permission_scope") or "all"  # legacy checkpoints omit scope
     if not (preset and (role is None or role == saved_role)
             and state.get("agent") == "pi"
             and permission in ("deny", "ask", "allow")
+            and scope in ("all", "mutating")
             and not (saved_role == "astra" and permission == "allow")
             and not (saved_role == "astra" and permission == "ask" and scope == "mutating")
             and state.get("model_requested") == preset["model"]
@@ -313,8 +330,16 @@ def resume_session(name, role=None, timeout=DEFAULT_WAIT):
                 **verify_lane(state, saved_role)}
     resumed = call("resume", name, timeout=timeout + PROCESS_GRACE)
     try:
+        if invalid_checkpoint_field(resumed):
+            raise CallError("resumed session returned a malformed checkpoint",
+                            error_class="lane_blocked")
         info = verify_lane(resumed, saved_role)
-    except CallError as exc:
+    except Exception as exc:
+        # Any verification failure closes the daemon we just started; a
+        # malformed response must not leave it running unverified.
+        if not isinstance(exc, CallError):
+            exc = CallError("resumed session could not be verified",
+                            error_class="lane_blocked")
         instance = resumed.get("daemon_instance")
         if instance:
             try:
@@ -323,7 +348,7 @@ def resume_session(name, role=None, timeout=DEFAULT_WAIT):
                 exc.details.update(cleanup_diagnostics(cleanup))
             else:
                 exc.details["closed"] = True
-        raise
+        raise exc
     return {"ok": True, "job": preset["job"], "already_running": False, **info}
 
 

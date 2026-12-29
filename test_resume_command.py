@@ -159,6 +159,51 @@ class ResumeCommandTests(unittest.TestCase):
                          "session cleanup was not confirmed")
         self.assertNotIn("closed", caught.exception.details)
 
+    def test_malformed_checkpoint_refused_before_resume(self):
+        for field, value in (("model_audit", ["stale"]), ("lane", "stale"),
+                             ("last_usage", ["stale"]),
+                             ("last_usage.after", ["stale"])):
+            with self.subTest(field=field):
+                self.actions.clear()
+                state = lane_state()
+                if field == "last_usage.after":
+                    state["last_usage"] = {"after": value}
+                else:
+                    state[field] = value
+                self.status_state = state
+                with self.assertRaises(wrapper.CallError) as caught:
+                    wrapper.resume_session("task")
+                self.assertEqual(caught.exception.details["error_class"], "lane_blocked")
+                self.assertIn(field, str(caught.exception))
+                self.assertNotIn("stale", json.dumps(caught.exception.details))
+                self.assertEqual(self.action_names(), ["status"])
+
+    def test_invalid_permission_scope_refused_before_resume(self):
+        self.status_state = lane_state(permission_scope="unknown")
+        with self.assertRaises(wrapper.CallError) as caught:
+            wrapper.resume_session("task")
+        self.assertEqual(caught.exception.details["error_class"], "lane_blocked")
+        self.assertEqual(self.action_names(), ["status"])
+
+    def test_legacy_missing_permission_scope_defaults_all(self):
+        state = lane_state()
+        del state["permission_scope"]
+        self.status_state = state
+        out = wrapper.resume_session("task")
+        self.assertTrue(out["ok"])
+        self.assertEqual(self.action_names(), ["status", "resume"])
+
+    def test_post_resume_malformed_checkpoint_closes_daemon(self):
+        self.resume_state = lane_state(status="idle", daemon_instance="daemon-2",
+                                       last_usage=["stale"])
+        with self.assertRaises(wrapper.CallError) as caught:
+            wrapper.resume_session("task")
+        self.assertEqual(caught.exception.details["error_class"], "lane_blocked")
+        self.assertEqual(self.action_names(), ["status", "resume", "close"])
+        self.assertEqual(self.actions[2][1], ("task", "--lane-instance", "daemon-2"))
+        self.assertIs(caught.exception.details["closed"], True)
+        self.assertNotIn("stale", json.dumps(caught.exception.details))
+
     def test_raw_resume_error_propagates(self):
         self.resume_error = wrapper.CallError(
             "resume unsupported: adapter must advertise loadSession and have a saved sessionId")
