@@ -315,7 +315,8 @@ def resume_session(name, role=None, timeout=DEFAULT_WAIT):
     saved_role = state.get("role")
     preset = ROLES.get(saved_role)
     permission = state.get("permission")
-    scope = state.get("permission_scope") or "all"  # legacy checkpoints omit scope
+    # Legacy checkpoints omit scope; explicit null/falsy is malformed, not legacy.
+    scope = state.get("permission_scope", "all")
     if not (preset and (role is None or role == saved_role)
             and state.get("agent") == "pi"
             and permission in ("deny", "ask", "allow")

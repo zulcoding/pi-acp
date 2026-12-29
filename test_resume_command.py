@@ -181,11 +181,14 @@ class ResumeCommandTests(unittest.TestCase):
                 self.assertEqual(self.action_names(), ["status"])
 
     def test_invalid_permission_scope_refused_before_resume(self):
-        self.status_state = lane_state(permission_scope="unknown")
-        with self.assertRaises(wrapper.CallError) as caught:
-            wrapper.resume_session("task")
-        self.assertEqual(caught.exception.details["error_class"], "lane_blocked")
-        self.assertEqual(self.action_names(), ["status"])
+        for value in ("unknown", False, "", [], None, 0):
+            with self.subTest(value=value):
+                self.actions.clear()
+                self.status_state = lane_state(permission_scope=value)
+                with self.assertRaises(wrapper.CallError) as caught:
+                    wrapper.resume_session("task")
+                self.assertEqual(caught.exception.details["error_class"], "lane_blocked")
+                self.assertEqual(self.action_names(), ["status"])
 
     def test_legacy_missing_permission_scope_defaults_all(self):
         state = lane_state()
