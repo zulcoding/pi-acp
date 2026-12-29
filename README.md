@@ -123,7 +123,9 @@ including the Astra blocks) before any daemon starts, and the resumed daemon
 must re-verify exactly like `spawn` or it is closed again. If the lane preset
 changed since spawn, resume is refused — spawn a fresh session. An already
 live session is verified and reported with `already_running: true` without
-starting a second daemon. Resume still requires the adapter to advertise
+starting a second daemon. `--timeout` is a minimum startup wait, extended to
+the saved session timeout so the wrapper never kills the launcher before its
+own cleanup path finishes. Resume still requires the adapter to advertise
 `loadSession` with a saved sessionId; raw resume errors propagate unchanged.
 
 Retrieving or stopping a turn without resending the prompt:

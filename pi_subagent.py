@@ -308,6 +308,10 @@ def resume_session(name, role=None, timeout=DEFAULT_WAIT):
     if field:
         raise CallError(f"saved session has invalid {field}; expected an object or null; "
                         "not resumed", error_class="lane_blocked")
+    saved_timeout = state.get("timeout")
+    if isinstance(saved_timeout, bool) or not isinstance(saved_timeout, int) or saved_timeout < 1:
+        raise CallError("saved session has no valid timeout; not resumed",
+                        error_class="lane_blocked", session=compact(state))
     saved_role = state.get("role")
     preset = ROLES.get(saved_role)
     permission = state.get("permission")
@@ -328,7 +332,10 @@ def resume_session(name, role=None, timeout=DEFAULT_WAIT):
         # we did not start.
         return {"ok": True, "job": preset["job"], "already_running": True,
                 **verify_lane(state, saved_role)}
-    resumed = call("resume", name, timeout=timeout + PROCESS_GRACE)
+    # The launcher bounds adapter startup by the saved session timeout and
+    # owns cleanup on failure; the wrapper must never kill it first, so the
+    # requested wait is a floor, extended to the saved timeout.
+    resumed = call("resume", name, timeout=max(timeout, saved_timeout) + PROCESS_GRACE)
     try:
         if invalid_checkpoint_field(resumed):
             raise CallError("resumed session returned a malformed checkpoint",
@@ -862,7 +869,8 @@ def main():
     p.add_argument("name")
     p.add_argument("--role", choices=ROLES, help="require the saved session to match this role")
     p.add_argument("--timeout", type=positive, default=DEFAULT_WAIT,
-                   help="startup wait limit; the saved session timeout still bounds the adapter")
+                   help="minimum startup wait; extended to the saved session timeout "
+                        "so the launcher cleanup is never cut off")
 
     for cmd in ("status", "close", "cancel"):
         p = sub.add_parser(cmd)

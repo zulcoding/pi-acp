@@ -13,7 +13,7 @@ import pi_subagent as wrapper
 def lane_state(role="sol", status="closed", **overrides):
     preset = wrapper.ROLES[role]
     state = dict(
-        name="task", status=status, agent="pi", role=role,
+        name="task", status=status, agent="pi", role=role, timeout=900,
         permission="deny", permission_scope="all",
         daemon_instance="daemon-1",
         model_requested=preset["model"],
@@ -65,7 +65,9 @@ class ResumeCommandTests(unittest.TestCase):
         out = wrapper.resume_session("task", timeout=60)
         self.assertEqual(self.action_names(), ["status", "resume"])
         self.assertEqual(self.actions[1][1], ("task",))
-        self.assertEqual(self.actions[1][2], {"timeout": 60 + wrapper.PROCESS_GRACE})
+        # Requested 60s is a floor: saved timeout 900 bounds the launcher,
+        # so the wrapper waits 900 + grace and never kills its cleanup.
+        self.assertEqual(self.actions[1][2], {"timeout": 900 + wrapper.PROCESS_GRACE})
         self.assertTrue(out["ok"])
         self.assertIs(out["already_running"], False)
         self.assertEqual(out["job"], "develop")
@@ -203,6 +205,20 @@ class ResumeCommandTests(unittest.TestCase):
         self.assertEqual(self.actions[2][1], ("task", "--lane-instance", "daemon-2"))
         self.assertIs(caught.exception.details["closed"], True)
         self.assertNotIn("stale", json.dumps(caught.exception.details))
+
+    def test_longer_requested_timeout_is_kept(self):
+        wrapper.resume_session("task", timeout=5000)
+        self.assertEqual(self.actions[1][2], {"timeout": 5000 + wrapper.PROCESS_GRACE})
+
+    def test_invalid_saved_timeout_refused_before_resume(self):
+        for value in (None, 0, -5, "900", True, 1.5):
+            with self.subTest(value=value):
+                self.actions.clear()
+                self.status_state = lane_state(timeout=value)
+                with self.assertRaises(wrapper.CallError) as caught:
+                    wrapper.resume_session("task")
+                self.assertEqual(caught.exception.details["error_class"], "lane_blocked")
+                self.assertEqual(self.action_names(), ["status"])
 
     def test_raw_resume_error_propagates(self):
         self.resume_error = wrapper.CallError(
