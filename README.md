@@ -297,8 +297,8 @@ onto this client/session layer:
 
 | Qwen Code pattern | pi-acp equivalent |
 |---|---|
-| Subagent `approvalMode`: `plan` / `default` / `auto-edit` / `yolo` | `--approval-mode` on `spawn`/`run`: plan=`deny`, default=`ask` all, auto-edit=`ask` mutating-only (read-only kinds auto-approved; ACP kinds are coarser than Qwen's edit-vs-shell split, so this never auto-approves a mutation), yolo=`allow` all. Conflicting `--permission`/`--permission-scope` flags fail closed. The review lane still rejects `yolo`/`auto-edit`. Status reports the derived `approval_mode`. |
-| Autocompact buffer (13,000 tokens) | `status` reports `context_remaining` and `context_advisory`: `compact_or_fresh_session` once ≤13,000 tokens remain, `ok` above that, `null` when usage is unknown (never guessed). |
+| Subagent `approvalMode`: `plan` / `default` / `auto-edit` / `yolo` | `--approval-mode` on `spawn`/`run`: plan=`deny`, default=`ask` all, auto-edit=`ask` mutating-only (read-only kinds auto-approved; ACP kinds are coarser than Qwen's edit-vs-shell split, so this never auto-approves a mutation), yolo=`allow` all. Modes govern only permission requests the adapter emits — `plan` is not a read-only sandbox for ungated Pi write/edit. Conflicting `--permission`/`--permission-scope` flags fail closed. The review lane still rejects `yolo`/`auto-edit`. Status reports the derived `approval_mode`. |
+| Autocompact buffer (13,000 tokens) | `status` reports `context_remaining` and `context_advisory`: `compact_or_fresh_session` once ≤13,000 effective tokens remain (272k cap minus 16,384 dispatch headroom, so the warning precedes `context_blocked`), `ok` above that, `null` when usage is unknown (never guessed). |
 | Declarative subagent definitions (name/model/approval/tools) | Lanes are declarative already: `PI_ACP_<LANE>_MODEL` / `_THOUGHT` env pins + fail-closed verification; approval mode is now part of that declaration at spawn. |
 | Persistent sessions, `/resume`, delta follow-ups | Session daemons + `resume`; follow-ups send only the delta. |
 | Loop guards (max turns, bounded retries) | `--max-resumes` (0–3, terminal-proof only), silence/wait deadlines, cancel grace. |

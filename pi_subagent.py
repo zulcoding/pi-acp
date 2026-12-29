@@ -77,12 +77,19 @@ def resolve_approval(approval_mode, permission, permission_scope):
     return want
 
 
+# Effective send budget mirrors acp_session dispatch guard: cap 272k,
+# reserve 16,384 headroom. Advisory must warn before sends are blocked.
+CONTEXT_CAP_TOKENS = 272_000
+CONTEXT_HEADROOM_TOKENS = 16_384
+
+
 def context_advisory(used, size):
-    """(remaining, advisory) using the Qwen Code 13k autocompact buffer."""
-    if not isinstance(used, (int, float)) or not isinstance(size, (int, float)) or size <= 0:
+    """(raw remaining, advisory); advisory uses the effective send budget."""
+    if type(used) is not int or type(size) is not int or used < 0 or size <= 0:
         return None, None
-    remaining = max(0, int(size - used))
-    if remaining <= COMPACT_BUFFER_TOKENS:
+    remaining = max(0, size - used)
+    effective_remaining = min(CONTEXT_CAP_TOKENS, size) - CONTEXT_HEADROOM_TOKENS - used
+    if effective_remaining <= COMPACT_BUFFER_TOKENS:
         return remaining, "compact_or_fresh_session"
     return remaining, "ok"
 

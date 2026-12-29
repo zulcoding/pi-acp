@@ -33,9 +33,22 @@ class ApprovalModeTests(unittest.TestCase):
 
 class ContextAdvisoryTests(unittest.TestCase):
     def test_compact_buffer_boundary(self):
-        self.assertEqual(m.context_advisory(272000 - 13000, 272000),
-                         (13000, "compact_or_fresh_session"))
-        self.assertEqual(m.context_advisory(272000 - 13001, 272000), (13001, "ok"))
+        # Effective budget: 272k cap - 16,384 headroom - 13k buffer.
+        edge = 272000 - 16384 - 13000
+        self.assertEqual(m.context_advisory(edge, 272000),
+                         (13000 + 16384, "compact_or_fresh_session"))
+        self.assertEqual(m.context_advisory(edge - 1, 272000),
+                         (13001 + 16384, "ok"))
+
+    def test_advisory_warns_before_dispatch_block(self):
+        # Sol pi-acp17 P2: 256k/272k already blocks sends; advisory must warn.
+        self.assertEqual(m.context_advisory(256000, 272000),
+                         (16000, "compact_or_fresh_session"))
+
+    def test_invalid_usage_is_none(self):
+        for used, size in [(-1, 272000), (float("inf"), 272000),
+                           (float("nan"), 272000), (True, 272000), (10.5, 272000)]:
+            self.assertEqual(m.context_advisory(used, size), (None, None))
 
     def test_unknown_usage_is_none_not_ok(self):
         self.assertEqual(m.context_advisory(None, 272000), (None, None))
