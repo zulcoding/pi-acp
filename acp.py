@@ -6,6 +6,7 @@ import os
 import re
 import secrets
 import select
+import shutil
 import signal
 import stat
 import subprocess
@@ -245,6 +246,27 @@ class AdapterRPCError(RuntimeError):
         super().__init__(f'{method} error: {self.adapter_message}')
 
 
+def preflight_adapter_command(spec, env):
+    """Fail fast with an actionable error when the adapter binary is missing.
+
+    A stale registry path (e.g. node_modules moved) otherwise surfaces as a
+    raw FileNotFoundError from Popen after credential scripts already ran.
+    Only the command name is reported, never env or argument values.
+    """
+    command = spec.get('command') or []
+    if not command or not isinstance(command[0], str) or not command[0]:
+        raise RuntimeError('adapter command is missing from the agents registry; run doctor')
+    program = expand(command[0])
+    if os.sep in program:
+        if not (os.path.isfile(program) and os.access(program, os.X_OK)):
+            raise RuntimeError(
+                f'adapter executable not found or not executable: {program}; '
+                'fix agents.json/ACP_AGENTS_JSON or run doctor')
+    elif shutil.which(program, path=env.get('PATH')) is None:
+        raise RuntimeError(
+            f'adapter executable not on PATH: {program}; '
+            'fix agents.json/ACP_AGENTS_JSON or run doctor')
+
 class ACPClient:
     def __init__(self, agent_name, spec, events_out, permission='deny', env=None, deadline=None, quiet=False, thought_level=None, permission_timeout=180, permission_scope='all'):
         self.thought_level = thought_level
@@ -289,6 +311,7 @@ class ACPClient:
         env = dict(os.environ)
         env.update({k: expand(v) for k, v in self.spec.get('env', {}).items()})
         env.update(self.env)
+        preflight_adapter_command(self.spec, env)
         scripts = dict(self.spec.get('surrogate_envs', {}))
         if self.spec.get('surrogate_env'):
             if not self.spec.get('surrogate_script'):
