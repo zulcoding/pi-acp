@@ -96,6 +96,11 @@ class ContextAdvisoryTests(unittest.TestCase):
         self.assertIsNone(info["context_remaining"])
         self.assertIsNone(info["context_advisory"])
         self.assertIsNone(info["context_used"])
+        # Explicit null (skipped queued turn) also nulls; absent legacy keeps.
+        state["last_turn_usage"] = None
+        self.assertIsNone(m.compact(state)["context_advisory"])
+        del state["last_turn_usage"]
+        self.assertEqual(m.compact(state)["context_advisory"], "ok")
 
 
 if __name__ == "__main__":

@@ -161,7 +161,8 @@ def compact(state):
     audit = state.get("model_audit") or {}
     usage = (state.get("last_usage") or {}).get("after") or {}
     last_turn_usage = state.get("last_turn_usage")
-    if isinstance(last_turn_usage, dict) and not last_turn_usage.get("fresh_this_turn"):
+    if "last_turn_usage" in state and not (isinstance(last_turn_usage, dict)
+                                           and last_turn_usage.get("fresh_this_turn")):
         usage = {}  # latest turn unmeasured: advisory unknown, never stale ok
     lane = state.get("lane") or {}
     status = state.get("status")
@@ -290,8 +291,8 @@ def send_once(name, prompt, file, wait, timeout, role, instance):
         except ValueError as exc:
             raise CallError(str(exc), turn_id=turn_id, name=name) from None
         result = wait_for_turn(name, turn_id, wait_limit)
-        if isinstance(result.get("usage"), dict):
-            if result["usage"].get("fresh_this_turn"):
+        if "usage" in result:
+            if isinstance(result.get("usage"), dict) and result["usage"].get("fresh_this_turn"):
                 apply_context(info, result["usage"].get("after") or {})
             else:
                 apply_context(info, {})  # unmeasured turn: null, not stale
