@@ -125,3 +125,15 @@ Rules:
 - One writer per session; one subagent per task, disjoint cwd/worktree per parallel lane.
 - A sent brief is not a result: verify the returned turn against the
   actual diff/tests/CI before reporting done.
+
+## Approval modes (Qwen Code pattern)
+
+Prefer `--approval-mode` over raw permission flags on `spawn`/`run`:
+`plan` (deny adapter permission requests — NOT a read-only sandbox;
+tools the adapter does not gate, e.g. Pi write/edit, still run),
+`default` (ask on every adapter permission request),
+`auto-edit` (read-only kinds auto, mutating kinds ask — develop lane
+only; same adapter-gating caveat),
+`yolo` (allow all, scoped worktree only; review lane rejects it).
+Check `context_advisory` in status: at `compact_or_fresh_session`
+(≤13k effective tokens left after cap/headroom) compact or start a fresh session before sending more.
