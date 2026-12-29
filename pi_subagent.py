@@ -220,6 +220,14 @@ def list_sessions(role=None):
     rows = _call_json("list", timeout=120)
     if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
         raise CallError("ACP list returned no valid JSON array of session objects")
+    # Validate all checkpoints before role filtering; never echo their contents.
+    for index, row in enumerate(rows, 1):
+        usage = row.get("last_usage")
+        for field, value in (("model_audit", row.get("model_audit")),
+                             ("lane", row.get("lane")), ("last_usage", usage),
+                             ("last_usage.after", usage.get("after") if isinstance(usage, dict) else None)):
+            if value is not None and not isinstance(value, dict):
+                raise CallError(f"ACP list row {index} has invalid {field}; expected an object or null")
     sessions = [compact(row) for row in rows if role is None or row.get("role") == role]
     return {"ok": True, "count": len(sessions), "sessions": sessions}
 

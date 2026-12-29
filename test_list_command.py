@@ -59,6 +59,35 @@ class ListCommandTests(unittest.TestCase):
                     self.assertRaisesRegex(wrapper.CallError, "ACP list returned no valid JSON array"):
                 wrapper.list_sessions("sol")
 
+    def test_malformed_nested_fields_fail_before_filtering(self):
+        for field in ("model_audit", "lane", "last_usage", "last_usage.after"):
+            for value in ("private-marker", ["private-marker"], "", []):
+                for role in (None, "sol"):
+                    row = {"role": "astra", "name": "private-marker"}
+                    if field == "last_usage.after":
+                        row["last_usage"] = {"after": value}
+                    else:
+                        row[field] = value
+                    with self.subTest(field=field, value=value, role=role):
+                        with patch.object(wrapper.subprocess, "run",
+                                          return_value=acp_result([{"role": "sol"}, row])), \
+                                self.assertRaises(wrapper.CallError) as caught:
+                            wrapper.list_sessions(role)
+                        self.assertEqual(caught.exception.details, {
+                            "ok": False, "schema_version": 1, "error_class": "adapter_error",
+                            "error": f"ACP list row 2 has invalid {field}; expected an object or null",
+                        })
+
+    def test_optional_nested_fields_accept_null(self):
+        rows = [{"model_audit": None, "lane": None, "last_usage": None},
+                {"last_usage": {"after": None}}]
+        with patch.object(wrapper.subprocess, "run", return_value=acp_result(rows)):
+            out = wrapper.list_sessions()
+        self.assertEqual(out["sessions"], [wrapper.compact(row) for row in rows])
+        for row in out["sessions"]:
+            self.assertIsNone(row["lane_verified"])
+            self.assertIsNone(row["context_advisory"])
+
     def test_existing_call_still_rejects_arrays(self):
         with patch.object(wrapper.subprocess, "run", return_value=acp_result([])), \
                 self.assertRaisesRegex(wrapper.CallError, "ACP status returned no valid JSON response"):
