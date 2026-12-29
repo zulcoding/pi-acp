@@ -52,7 +52,7 @@ class TestSkillDocumentation(unittest.TestCase):
 
     def test_terminal_error_recovery_requires_explicit_resume(self):
         self.assertIn(
-            'after confirming adapter cleanup, explicitly use acp_session.py resume <name>',
+            'after confirming adapter cleanup, explicitly use pi_subagent.py resume <name>',
             self.skill,
         )
         self.assertIn('without replaying the failed prompt or its queue', self.skill)

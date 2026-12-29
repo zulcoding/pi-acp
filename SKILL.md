@@ -37,12 +37,21 @@ python3 $S cancel <name> --turn <turn_id>  # cancel only the running turn
 python3 $S list --role sol               # omit --role to list all sessions
 python3 $S status <name>
 python3 $S close <name>
+python3 $S resume <name>                 # lane-verified resume of a closed session
 ```
 
 Rules:
 
 - `list` is read-only discovery: it sends nothing and returns compact status
   rows. `lane_verified` is reported state, not a new check; `send` still re-verifies.
+- `resume <name> [--role sol|astra]` resumes a closed lane session with lane
+  verification: the saved checkpoint must still match the current lane preset
+  (role/model/thought/permission, Astra blocks included) before any daemon
+  starts, and the resumed daemon re-verifies like `spawn` or is closed again.
+  A preset change since spawn is refused; spawn fresh instead. An already
+  live session returns `already_running: true` after verification. Still
+  requires adapter `loadSession` + saved sessionId. Prefer this over raw
+  `acp_session.py resume`, which skips lane checks.
 - A send without `--wait` queues the turn and prints its `turn_id`;
   retrieve the result with `wait <name> --turn <turn_id>`, which sends
   no prompt. If the waiting client died, `wait` the same turn instead
@@ -88,7 +97,7 @@ Rules:
 - `run` and `send --wait` accept `--max-resumes N` (0–3, default 0).
   A positive limit requires `daemon_capabilities.cancel_intent_tracking_runtime: true`
   in live daemon status. The legacy `cancel_intent_tracking` flag is not accepted.
-  Close an older daemon first, then use `acp_session.py resume <name>` with
+  Close an older daemon first, then use `pi_subagent.py resume <name>` with
   the updated code if the adapter supports `loadSession`; otherwise use
   `pi_subagent.py spawn` with a fresh name (`close` keeps the saved state).
   A clean `max_tokens` stop can trigger a delta prompt to verify state and
@@ -102,7 +111,7 @@ Rules:
   `terminal_proof: uncertain` stops the client and session from accepting
   prompts. Neither `uncertain` nor `transport_closed` allows same-session
   continuation. After confirming adapter cleanup, explicitly use
-  `acp_session.py resume <name>` if the adapter supports `loadSession`.
+  `pi_subagent.py resume <name>` if the adapter supports `loadSession`.
   This loads history without replaying the failed prompt or its queue;
   inspect side effects before sending anything new.
   Cancellation (including `cancel_requested: true` on failed or `max_tokens`

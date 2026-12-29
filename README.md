@@ -109,11 +109,22 @@ python3 pi_subagent.py send myproj-sol-1 --prompt "<delta only>" --wait
 python3 pi_subagent.py list --role sol     # omit --role to list all sessions
 python3 pi_subagent.py status myproj-sol-1   # model/thought verified, context used/size
 python3 pi_subagent.py close myproj-sol-1
+python3 pi_subagent.py resume myproj-sol-1   # lane-verified resume of the closed session
 ```
 
 `list` returns a count and compact status rows without pending permissions.
 It sends no prompts and does not verify lanes: `lane_verified` is reported
 state, and `send` still re-verifies the lane.
+
+`resume <name> [--role sol|astra]` resumes a closed lane session through the
+wrapper instead of raw `acp_session.py resume`: the saved checkpoint must
+still match the current lane preset (role, model, thought, permission rules
+including the Astra blocks) before any daemon starts, and the resumed daemon
+must re-verify exactly like `spawn` or it is closed again. If the lane preset
+changed since spawn, resume is refused — spawn a fresh session. An already
+live session is verified and reported with `already_running: true` without
+starting a second daemon. Resume still requires the adapter to advertise
+`loadSession` with a saved sessionId; raw resume errors propagate unchanged.
 
 Retrieving or stopping a turn without resending the prompt:
 
@@ -159,7 +170,7 @@ always waits) or `send --wait`, and defaults to 0. A positive limit requires
 a running daemon that advertises `daemon_capabilities.cancel_intent_tracking_runtime: true`
 explicitly in live status. The legacy `cancel_intent_tracking` flag is not
 accepted because an older daemon can echo it from a checkpoint.
-To upgrade an older daemon, close it, then use `acp_session.py resume <name>`
+To upgrade an older daemon, close it, then use `pi_subagent.py resume <name>`
 with the updated code if the adapter supports `loadSession`. Otherwise,
 use `pi_subagent.py spawn` with a fresh name (`close` keeps the saved state).
 The default and `0` still work with older daemons. Use only with one writer per session.
@@ -178,7 +189,7 @@ A terminal reply proves the turn ended, not what its actions did.
 If `terminal_proof` is `uncertain`, the client and session stop accepting
 prompts. `transport_closed` also forbids same-session continuation. Neither
 case triggers a new prompt. After adapter cleanup is confirmed, recovery is
-a separate, explicit `acp_session.py resume <name>` if supported; it loads
+a separate, explicit `pi_subagent.py resume <name>` if supported; it loads
 history without replaying the failed prompt or its queue. Inspect side effects
 before deciding what to send next. Cancellation (including
 `cancel_requested: true` on a failed or `max_tokens` turn), refusal,

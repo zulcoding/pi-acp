@@ -348,7 +348,7 @@ class SessionTests(unittest.TestCase):
             call.assert_called_once_with('status', 'task')
         self.assertEqual(raised.exception.details['error_class'], 'lane_blocked')
         self.assertEqual((self.root / 'count').read_text(), '1')
-        self.assertIn('acp_session.py resume <name>', str(raised.exception))
+        self.assertIn('pi_subagent.py resume <name>', str(raised.exception))
         self.assertIn('spawn with a fresh name', str(raised.exception))
 
         same_name = self.start(check=False)

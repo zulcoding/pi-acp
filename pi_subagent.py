@@ -284,6 +284,49 @@ def spawn(role, name, cwd, permission, timeout, permission_scope='all'):
     return {"ok": True, "job": preset["job"], **info}
 
 
+def resume_session(name, role=None, timeout=DEFAULT_WAIT):
+    """Resume a closed lane session without dropping lane verification.
+
+    Raw `acp_session.py resume` reuses the saved model/permission unchecked;
+    here the checkpoint must still match the current lane preset before any
+    daemon starts, and the resumed daemon must re-verify like spawn().
+    """
+    state = call("status", name)
+    saved_role = state.get("role")
+    preset = ROLES.get(saved_role)
+    permission = state.get("permission")
+    scope = state.get("permission_scope") or "all"
+    if not (preset and (role is None or role == saved_role)
+            and state.get("agent") == "pi"
+            and permission in ("deny", "ask", "allow")
+            and not (saved_role == "astra" and permission == "allow")
+            and not (saved_role == "astra" and permission == "ask" and scope == "mutating")
+            and state.get("model_requested") == preset["model"]
+            and state.get("thought_level_requested") == preset["thought"]):
+        raise CallError("saved session does not match the current Pi subagent lane; "
+                        "not resumed (spawn a fresh session instead)",
+                        error_class="lane_blocked", session=compact(state))
+    if state.get("status") in ("idle", "running"):
+        # Already live: verify, never start a second daemon, never close one
+        # we did not start.
+        return {"ok": True, "job": preset["job"], "already_running": True,
+                **verify_lane(state, saved_role)}
+    resumed = call("resume", name, timeout=timeout + PROCESS_GRACE)
+    try:
+        info = verify_lane(resumed, saved_role)
+    except CallError as exc:
+        instance = resumed.get("daemon_instance")
+        if instance:
+            try:
+                close_spawned(name, instance)
+            except CallError as cleanup:
+                exc.details.update(cleanup_diagnostics(cleanup))
+            else:
+                exc.details["closed"] = True
+        raise
+    return {"ok": True, "job": preset["job"], "already_running": False, **info}
+
+
 def wait_for_turn(name, turn_id, timeout):
     try:
         return call("wait", name, "--turn", turn_id, "--timeout", str(timeout),
@@ -397,7 +440,7 @@ def send(name, prompt, file, wait, timeout, role=None, instance=None, max_resume
         if not isinstance(capabilities, dict) or capabilities.get("cancel_intent_tracking_runtime") is not True:
             raise CallError("session daemon does not advertise runtime cancel-intent tracking; "
                             "before using --max-resumes, "
-                            "close it, then use acp_session.py resume <name> if the adapter supports loadSession; "
+                            "close it, then use pi_subagent.py resume <name> if the adapter supports loadSession; "
                             "otherwise spawn with a fresh name", error_class="lane_blocked", session=info)
         # Re-check the same daemon in send_once; it may have been replaced
         # since this read-only capability check.
@@ -790,6 +833,12 @@ def main():
     p.add_argument("--max-resumes", type=resume_limit, metavar="N",
                    help="continue after max_tokens or confirmed terminal timeout/socket error (0..3, default 0)")
 
+    p = sub.add_parser("resume", help="resume a closed Sol/Astra session with lane verification")
+    p.add_argument("name")
+    p.add_argument("--role", choices=ROLES, help="require the saved session to match this role")
+    p.add_argument("--timeout", type=positive, default=DEFAULT_WAIT,
+                   help="startup wait limit; the saved session timeout still bounds the adapter")
+
     for cmd in ("status", "close", "cancel"):
         p = sub.add_parser(cmd)
         p.add_argument("name")
@@ -821,6 +870,8 @@ def main():
         out = run(a.role, a.name, a.cwd, a.permission, a.prompt, a.file, a.timeout, a.close, a.max_resumes or 0, a.permission_scope)
     elif a.cmd == "list":
         out = list_sessions(a.role)
+    elif a.cmd == "resume":
+        out = resume_session(a.name, a.role, a.timeout)
     elif a.cmd == "status":
         state = call("status", a.name)
         out = {"ok": True, **compact(state), "pending_permissions": state.get("pending_permissions", [])}
