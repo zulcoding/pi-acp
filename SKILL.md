@@ -34,12 +34,15 @@ python3 $S send <name> --file brief.md --wait
 python3 $S send <name> --prompt "<delta only>" --wait
 python3 $S wait <name> --turn <turn_id>    # retrieve a queued turn, sends nothing
 python3 $S cancel <name> --turn <turn_id>  # cancel only the running turn
+python3 $S list --role sol               # omit --role to list all sessions
 python3 $S status <name>
 python3 $S close <name>
 ```
 
 Rules:
 
+- `list` is read-only discovery: it sends nothing and returns compact status
+  rows. `lane_verified` is reported state, not a new check; `send` still re-verifies.
 - A send without `--wait` queues the turn and prints its `turn_id`;
   retrieve the result with `wait <name> --turn <turn_id>`, which sends
   no prompt. If the waiting client died, `wait` the same turn instead

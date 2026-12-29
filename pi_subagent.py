@@ -117,7 +117,7 @@ def last_json(text):
         return None
 
 
-def call(*args, timeout=120):
+def _call_json(*args, timeout):
     try:
         proc = subprocess.run(
             [sys.executable, str(ACP), *args],
@@ -152,6 +152,11 @@ def call(*args, timeout=120):
             error_class = details.get("error_class")
         raise CallError(err or f"ACP {args[0]} exited {proc.returncode}",
                         error_class=error_class or "adapter_error", **diagnostics)
+    return result
+
+
+def call(*args, timeout=120):
+    result = _call_json(*args, timeout=timeout)
     if not isinstance(result, dict):
         raise CallError(f"ACP {args[0]} returned no valid JSON response")
     return result
@@ -209,6 +214,22 @@ def compact(state):
         "adapter_cleanup_confirmed": state.get("adapter_cleanup_confirmed"),
         "steering_uncertain": state.get("steering_uncertain"),
     }
+
+
+def list_sessions(role=None):
+    rows = _call_json("list", timeout=120)
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise CallError("ACP list returned no valid JSON array of session objects")
+    # Validate all checkpoints before role filtering; never echo their contents.
+    for index, row in enumerate(rows, 1):
+        usage = row.get("last_usage")
+        for field, value in (("model_audit", row.get("model_audit")),
+                             ("lane", row.get("lane")), ("last_usage", usage),
+                             ("last_usage.after", usage.get("after") if isinstance(usage, dict) else None)):
+            if value is not None and not isinstance(value, dict):
+                raise CallError(f"ACP list row {index} has invalid {field}; expected an object or null")
+    sessions = [compact(row) for row in rows if role is None or row.get("role") == role]
+    return {"ok": True, "count": len(sessions), "sessions": sessions}
 
 
 def verify_lane(state, role=None, instance=None):
@@ -718,6 +739,9 @@ def main():
 
     sub.add_parser("doctor", help="check local setup without starting a session")
 
+    p = sub.add_parser("list", help="list compact session status without sending a prompt")
+    p.add_argument("--role", choices=ROLES, help="filter by reported session role")
+
     p = sub.add_parser("spawn", help="start a Sol/Astra ACP subagent session")
     p.add_argument("role", choices=ROLES)
     p.add_argument("--name", required=True)
@@ -795,6 +819,8 @@ def main():
                "completed_successfully": result.get("completed_successfully")}
     elif a.cmd == "run":
         out = run(a.role, a.name, a.cwd, a.permission, a.prompt, a.file, a.timeout, a.close, a.max_resumes or 0, a.permission_scope)
+    elif a.cmd == "list":
+        out = list_sessions(a.role)
     elif a.cmd == "status":
         state = call("status", a.name)
         out = {"ok": True, **compact(state), "pending_permissions": state.get("pending_permissions", [])}
