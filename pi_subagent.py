@@ -87,6 +87,14 @@ def context_advisory(used, size):
     return remaining, "ok"
 
 
+def apply_context(info, usage):
+    """Replace all context fields together so none go stale (Dot pi-acp17)."""
+    remaining, advisory = context_advisory(usage.get("used"), usage.get("size"))
+    info.update(context_used=usage.get("used"), context_size=usage.get("size"),
+                context_remaining=remaining, context_advisory=advisory)
+    return info
+
+
 class CallError(Exception):
     def __init__(self, error, **details):
         error = redact_diagnostic(error)
@@ -274,7 +282,7 @@ def send_once(name, prompt, file, wait, timeout, role, instance):
         result = wait_for_turn(name, turn_id, wait_limit)
         if isinstance(result.get("usage"), dict) and result["usage"].get("fresh_this_turn"):
             usage = result["usage"].get("after") or {}
-            info.update(context_used=usage.get("used"), context_size=usage.get("size"))
+            apply_context(info, usage)
     return {"ok": True, "turn_id": turn_id, "session": info, "result": result,
             "completed_successfully": result.get("completed_successfully") if wait else None}
 

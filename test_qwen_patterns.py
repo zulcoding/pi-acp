@@ -1,5 +1,6 @@
 """Qwen Code patterns applied to pi-acp: approval modes + compact buffer."""
 import unittest
+from unittest.mock import patch
 
 import pi_subagent as m
 
@@ -47,6 +48,30 @@ class ContextAdvisoryTests(unittest.TestCase):
         self.assertEqual(info["approval_mode"], "auto-edit")
         self.assertEqual(info["context_remaining"], 7000)
         self.assertEqual(info["context_advisory"], "compact_or_fresh_session")
+
+    def test_send_once_refreshes_advisory_crossing_buffer(self):
+        # Dot pi-acp17 P2: post-turn usage must refresh remaining/advisory,
+        # not just used/size, when a turn crosses the 13k boundary.
+        info = {"lane_instance": "inst", "context_used": 250000,
+                "context_size": 272000, "context_remaining": 22000,
+                "context_advisory": "ok"}
+
+        def fake_call(*args, **kwargs):
+            return dict(status="idle") if args[0] == "status" else dict(turn_id="t", timeout=60)
+
+        def fake_wait(name, turn_id, limit):
+            return dict(stopReason="end_turn", completed_successfully=True,
+                        usage={"fresh_this_turn": True,
+                               "after": {"used": 265000, "size": 272000}})
+
+        with patch.object(m, "verify_lane", return_value=info), \
+                patch.object(m, "call", side_effect=fake_call), \
+                patch.object(m, "wait_for_turn", side_effect=fake_wait):
+            out = m.send_once("s1", "hi", None, True, 60, None, None)
+        session = out["session"]
+        self.assertEqual(session["context_used"], 265000)
+        self.assertEqual(session["context_remaining"], 7000)
+        self.assertEqual(session["context_advisory"], "compact_or_fresh_session")
 
 
 if __name__ == "__main__":
