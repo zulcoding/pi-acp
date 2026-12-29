@@ -313,7 +313,7 @@ def resume_session(name, role=None, timeout=DEFAULT_WAIT):
         raise CallError("saved session has no valid timeout; not resumed",
                         error_class="lane_blocked", session=compact(state))
     saved_role = state.get("role")
-    preset = ROLES.get(saved_role)
+    preset = ROLES.get(saved_role) if isinstance(saved_role, str) else None
     permission = state.get("permission")
     # Legacy checkpoints omit scope; explicit null/falsy is malformed, not legacy.
     scope = state.get("permission_scope", "all")
@@ -349,13 +349,17 @@ def resume_session(name, role=None, timeout=DEFAULT_WAIT):
             exc = CallError("resumed session could not be verified",
                             error_class="lane_blocked")
         instance = resumed.get("daemon_instance")
-        if instance:
+        if isinstance(instance, str) and instance:
             try:
                 close_spawned(name, instance)
             except CallError as cleanup:
                 exc.details.update(cleanup_diagnostics(cleanup))
             else:
                 exc.details["closed"] = True
+        else:
+            exc.details.update(
+                cleanup_error="resumed daemon instance unknown; cleanup unconfirmed",
+                cleanup_error_class="adapter_error")
         raise exc
     return {"ok": True, "job": preset["job"], "already_running": False, **info}
 

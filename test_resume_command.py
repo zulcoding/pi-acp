@@ -223,6 +223,31 @@ class ResumeCommandTests(unittest.TestCase):
                 self.assertEqual(caught.exception.details["error_class"], "lane_blocked")
                 self.assertEqual(self.action_names(), ["status"])
 
+    def test_nonscalar_role_refused_before_resume(self):
+        for value in (["sol"], {"role": "sol"}, 7, None, True):
+            with self.subTest(value=value):
+                self.actions.clear()
+                state = lane_state()
+                state["role"] = value
+                self.status_state = state
+                with self.assertRaises(wrapper.CallError) as caught:
+                    wrapper.resume_session("task")
+                self.assertEqual(caught.exception.details["error_class"], "lane_blocked")
+                self.assertEqual(self.action_names(), ["status"])
+
+    def test_post_resume_failure_without_instance_reports_unconfirmed(self):
+        self.resume_state = lane_state(status="idle", daemon_instance=None,
+                                       model_verified=False,
+                                       lane=dict(role="sol", instance=None,
+                                                 verified=True,
+                                                 model=wrapper.ROLES["sol"]["model"],
+                                                 thought=wrapper.ROLES["sol"]["thought"]))
+        with self.assertRaises(wrapper.CallError) as caught:
+            wrapper.resume_session("task")
+        self.assertEqual(self.action_names(), ["status", "resume"])  # no close attempted
+        self.assertNotIn("closed", caught.exception.details)
+        self.assertIn("cleanup unconfirmed", caught.exception.details["cleanup_error"])
+
     def test_raw_resume_error_propagates(self):
         self.resume_error = wrapper.CallError(
             "resume unsupported: adapter must advertise loadSession and have a saved sessionId")
