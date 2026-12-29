@@ -216,18 +216,30 @@ def compact(state):
     }
 
 
+def invalid_checkpoint_field(state):
+    """First nested field compact() cannot safely read, or None.
+
+    Malformed checkpoints must fail closed structured, never crash compact()
+    (which, post-resume, would skip cleanup and leave a daemon running).
+    """
+    usage = state.get("last_usage")
+    for field, value in (("model_audit", state.get("model_audit")),
+                         ("lane", state.get("lane")), ("last_usage", usage),
+                         ("last_usage.after", usage.get("after") if isinstance(usage, dict) else None)):
+        if value is not None and not isinstance(value, dict):
+            return field
+    return None
+
+
 def list_sessions(role=None):
     rows = _call_json("list", timeout=120)
     if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
         raise CallError("ACP list returned no valid JSON array of session objects")
     # Validate all checkpoints before role filtering; never echo their contents.
     for index, row in enumerate(rows, 1):
-        usage = row.get("last_usage")
-        for field, value in (("model_audit", row.get("model_audit")),
-                             ("lane", row.get("lane")), ("last_usage", usage),
-                             ("last_usage.after", usage.get("after") if isinstance(usage, dict) else None)):
-            if value is not None and not isinstance(value, dict):
-                raise CallError(f"ACP list row {index} has invalid {field}; expected an object or null")
+        field = invalid_checkpoint_field(row)
+        if field:
+            raise CallError(f"ACP list row {index} has invalid {field}; expected an object or null")
     sessions = [compact(row) for row in rows if role is None or row.get("role") == role]
     return {"ok": True, "count": len(sessions), "sessions": sessions}
 
@@ -282,6 +294,74 @@ def spawn(role, name, cwd, permission, timeout, permission_scope='all'):
                 exc.details["closed"] = True
         raise
     return {"ok": True, "job": preset["job"], **info}
+
+
+def resume_session(name, role=None, timeout=DEFAULT_WAIT):
+    """Resume a closed lane session without dropping lane verification.
+
+    Raw `acp_session.py resume` reuses the saved model/permission unchecked;
+    here the checkpoint must still match the current lane preset before any
+    daemon starts, and the resumed daemon must re-verify like spawn().
+    """
+    state = call("status", name)
+    field = invalid_checkpoint_field(state)
+    if field:
+        raise CallError(f"saved session has invalid {field}; expected an object or null; "
+                        "not resumed", error_class="lane_blocked")
+    saved_timeout = state.get("timeout")
+    if isinstance(saved_timeout, bool) or not isinstance(saved_timeout, int) or saved_timeout < 1:
+        raise CallError("saved session has no valid timeout; not resumed",
+                        error_class="lane_blocked", session=compact(state))
+    saved_role = state.get("role")
+    preset = ROLES.get(saved_role) if isinstance(saved_role, str) else None
+    permission = state.get("permission")
+    # Legacy checkpoints omit scope; explicit null/falsy is malformed, not legacy.
+    scope = state.get("permission_scope", "all")
+    if not (preset and (role is None or role == saved_role)
+            and state.get("agent") == "pi"
+            and permission in ("deny", "ask", "allow")
+            and scope in ("all", "mutating")
+            and not (saved_role == "astra" and permission == "allow")
+            and not (saved_role == "astra" and permission == "ask" and scope == "mutating")
+            and state.get("model_requested") == preset["model"]
+            and state.get("thought_level_requested") == preset["thought"]):
+        raise CallError("saved session does not match the current Pi subagent lane; "
+                        "not resumed (spawn a fresh session instead)",
+                        error_class="lane_blocked", session=compact(state))
+    if state.get("status") in ("idle", "running"):
+        # Already live: verify, never start a second daemon, never close one
+        # we did not start.
+        return {"ok": True, "job": preset["job"], "already_running": True,
+                **verify_lane(state, saved_role)}
+    # The launcher bounds adapter startup by the saved session timeout and
+    # owns cleanup on failure; the wrapper must never kill it first, so the
+    # requested wait is a floor, extended to the saved timeout.
+    resumed = call("resume", name, timeout=max(timeout, saved_timeout) + PROCESS_GRACE)
+    try:
+        if invalid_checkpoint_field(resumed):
+            raise CallError("resumed session returned a malformed checkpoint",
+                            error_class="lane_blocked")
+        info = verify_lane(resumed, saved_role)
+    except Exception as exc:
+        # Any verification failure closes the daemon we just started; a
+        # malformed response must not leave it running unverified.
+        if not isinstance(exc, CallError):
+            exc = CallError("resumed session could not be verified",
+                            error_class="lane_blocked")
+        instance = resumed.get("daemon_instance")
+        if isinstance(instance, str) and instance:
+            try:
+                close_spawned(name, instance)
+            except CallError as cleanup:
+                exc.details.update(cleanup_diagnostics(cleanup))
+            else:
+                exc.details["closed"] = True
+        else:
+            exc.details.update(
+                cleanup_error="resumed daemon instance unknown; cleanup unconfirmed",
+                cleanup_error_class="adapter_error")
+        raise exc
+    return {"ok": True, "job": preset["job"], "already_running": False, **info}
 
 
 def wait_for_turn(name, turn_id, timeout):
@@ -397,7 +477,7 @@ def send(name, prompt, file, wait, timeout, role=None, instance=None, max_resume
         if not isinstance(capabilities, dict) or capabilities.get("cancel_intent_tracking_runtime") is not True:
             raise CallError("session daemon does not advertise runtime cancel-intent tracking; "
                             "before using --max-resumes, "
-                            "close it, then use acp_session.py resume <name> if the adapter supports loadSession; "
+                            "close it, then use pi_subagent.py resume <name> if the adapter supports loadSession; "
                             "otherwise spawn with a fresh name", error_class="lane_blocked", session=info)
         # Re-check the same daemon in send_once; it may have been replaced
         # since this read-only capability check.
@@ -790,6 +870,13 @@ def main():
     p.add_argument("--max-resumes", type=resume_limit, metavar="N",
                    help="continue after max_tokens or confirmed terminal timeout/socket error (0..3, default 0)")
 
+    p = sub.add_parser("resume", help="resume a closed Sol/Astra session with lane verification")
+    p.add_argument("name")
+    p.add_argument("--role", choices=ROLES, help="require the saved session to match this role")
+    p.add_argument("--timeout", type=positive, default=DEFAULT_WAIT,
+                   help="minimum startup wait; extended to the saved session timeout "
+                        "so the launcher cleanup is never cut off")
+
     for cmd in ("status", "close", "cancel"):
         p = sub.add_parser(cmd)
         p.add_argument("name")
@@ -821,6 +908,8 @@ def main():
         out = run(a.role, a.name, a.cwd, a.permission, a.prompt, a.file, a.timeout, a.close, a.max_resumes or 0, a.permission_scope)
     elif a.cmd == "list":
         out = list_sessions(a.role)
+    elif a.cmd == "resume":
+        out = resume_session(a.name, a.role, a.timeout)
     elif a.cmd == "status":
         state = call("status", a.name)
         out = {"ok": True, **compact(state), "pending_permissions": state.get("pending_permissions", [])}
