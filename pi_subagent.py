@@ -47,6 +47,44 @@ RECOVERY_PROMPT = (
     "report it instead of retrying it."
 )
 SCHEMA_VERSION = 1  # wrapper output; also used when the daemon predates versioning
+# Qwen Code approval modes mapped onto ACP permission + scope. Qwen's
+# auto-edit auto-approves edits and asks for shell; ACP tool kinds here are
+# coarser, so auto-edit auto-approves read-only kinds and asks for
+# mutating/unknown ones -- never silently broader than the label suggests.
+APPROVAL_MODES = {
+    "plan": ("deny", "all"),        # read-only planning, no tool approval
+    "default": ("ask", "all"),      # ask before every tool call
+    "auto-edit": ("ask", "mutating"),  # read-only auto, mutating asks
+    "yolo": ("allow", "all"),       # approve everything (Astra still blocked)
+}
+# Qwen Code autocompact buffer: warn when this many tokens remain.
+COMPACT_BUFFER_TOKENS = 13_000
+
+
+def resolve_approval(approval_mode, permission, permission_scope):
+    """Return (permission, scope); explicit flags must agree with the mode."""
+    if approval_mode is None:
+        return permission or "deny", permission_scope or "all"
+    want = APPROVAL_MODES[approval_mode]
+    if permission is not None and permission != want[0]:
+        raise ValueError(
+            f"--approval-mode {approval_mode} means --permission {want[0]}, "
+            f"not {permission}; pass only one")
+    if permission_scope is not None and permission_scope != want[1]:
+        raise ValueError(
+            f"--approval-mode {approval_mode} means --permission-scope {want[1]}, "
+            f"not {permission_scope}; pass only one")
+    return want
+
+
+def context_advisory(used, size):
+    """(remaining, advisory) using the Qwen Code 13k autocompact buffer."""
+    if not isinstance(used, (int, float)) or not isinstance(size, (int, float)) or size <= 0:
+        return None, None
+    remaining = max(0, int(size - used))
+    if remaining <= COMPACT_BUFFER_TOKENS:
+        return remaining, "compact_or_fresh_session"
+    return remaining, "ok"
 
 
 class CallError(Exception):
@@ -127,6 +165,9 @@ def compact(state):
         "role": state.get("role"),
         "permission": state.get("permission"),
         "permission_scope": state.get("permission_scope") or "all",
+        "approval_mode": next((k for k, v in APPROVAL_MODES.items()
+                               if v == (state.get("permission"),
+                                        state.get("permission_scope") or "all")), None),
         "lane_verified": lane.get("verified"),
         "lane_instance": lane.get("instance", state.get("daemon_instance")),
         "model": lane.get("model", audit.get("effective")),
@@ -135,6 +176,8 @@ def compact(state):
         "thought_verified": audit.get("thought_level_verified") is True,
         "context_used": usage.get("used"),
         "context_size": usage.get("size"),
+        "context_remaining": context_advisory(usage.get("used"), usage.get("size"))[0],
+        "context_advisory": context_advisory(usage.get("used"), usage.get("size"))[1],
         "turns_completed": state.get("turns_completed"),
         "last_stopReason": state.get("last_stopReason"),
         "current_turn_id": state.get("current_turn_id"),
@@ -658,8 +701,11 @@ def main():
     p.add_argument("role", choices=ROLES)
     p.add_argument("--name", required=True)
     p.add_argument("--cwd", required=True)
-    p.add_argument("--permission", choices=("deny", "allow", "ask"), default="deny")
-    p.add_argument("--permission-scope", choices=("all", "mutating"), default="all",
+    p.add_argument("--approval-mode", choices=tuple(APPROVAL_MODES),
+                   help="Qwen Code approval mode: plan=deny, default=ask all, "
+                        "auto-edit=ask mutating only, yolo=allow all")
+    p.add_argument("--permission", choices=("deny", "allow", "ask"), default=None)
+    p.add_argument("--permission-scope", choices=("all", "mutating"), default=None,
                    help="with ask: mutating auto-approves read-only kinds, asks only mutating/unknown")
     p.add_argument("--timeout", type=positive, default=DEFAULT_WAIT)
 
@@ -688,8 +734,11 @@ def main():
     src = p.add_mutually_exclusive_group(required=True)
     src.add_argument("--prompt")
     src.add_argument("--file")
-    p.add_argument("--permission", choices=("deny", "allow", "ask"), default="deny")
-    p.add_argument("--permission-scope", choices=("all", "mutating"), default="all",
+    p.add_argument("--approval-mode", choices=tuple(APPROVAL_MODES),
+                   help="Qwen Code approval mode: plan=deny, default=ask all, "
+                        "auto-edit=ask mutating only, yolo=allow all")
+    p.add_argument("--permission", choices=("deny", "allow", "ask"), default=None)
+    p.add_argument("--permission-scope", choices=("all", "mutating"), default=None,
                    help="with ask: mutating auto-approves read-only kinds, asks only mutating/unknown")
     p.add_argument("--timeout", type=positive, default=DEFAULT_WAIT)
     p.add_argument("--close", action="store_true", help="close the session even if send or wait fails")
@@ -707,6 +756,12 @@ def main():
         out = doctor()
         print(json.dumps(out))
         return 0 if out['ok'] else 1
+    if a.cmd in ("spawn", "run"):
+        try:
+            a.permission, a.permission_scope = resolve_approval(
+                a.approval_mode, a.permission, a.permission_scope)
+        except ValueError as exc:
+            parser.error(str(exc))
     if a.cmd == "spawn":
         out = spawn(a.role, a.name, a.cwd, a.permission, a.timeout, a.permission_scope)
     elif a.cmd == "send":

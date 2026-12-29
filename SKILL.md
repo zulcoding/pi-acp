@@ -125,3 +125,12 @@ Rules:
 - One writer per session; one subagent per task, disjoint cwd/worktree per parallel lane.
 - A sent brief is not a result: verify the returned turn against the
   actual diff/tests/CI before reporting done.
+
+## Approval modes (Qwen Code pattern)
+
+Prefer `--approval-mode` over raw permission flags on `spawn`/`run`:
+`plan` (read-only review/planning), `default` (ask everything),
+`auto-edit` (read-only auto, mutating asks — develop lane only),
+`yolo` (allow all, scoped worktree only; review lane rejects it).
+Check `context_advisory` in status: at `compact_or_fresh_session`
+(≤13k tokens left) compact or start a fresh session before sending more.
