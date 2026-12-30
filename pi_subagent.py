@@ -558,11 +558,23 @@ def run(role, name, cwd, permission, prompt, file, timeout, close, max_resumes=0
     return out
 
 
-def undo_turns(rows, drop=1):
+def _terminal_success(row):
+    """Assistant row is a verified successful terminal outcome."""
+    if row.get("stopReason") not in ("end_turn", "max_tokens"):
+        return False
+    if row.get("error") not in (None, "None", ""):
+        return False
+    if row.get("outcome") not in (None, "completed"):
+        return False
+    return row.get("completed_successfully") in (None, True, "True")
+
+
+def undo_turns(rows, drop=1, generation=None):
     """Completed (user, assistant) turn pairs minus the last `drop` turns.
 
     Pure transcript selection for fork-replay undo: only turns with both a
-    user row and a terminal assistant row count, in transcript order.
+    user row and a verified successful terminal assistant row count, in
+    transcript order. Rows from another session generation never count.
     """
     if drop < 1:
         raise ValueError("drop must be >= 1")
@@ -570,12 +582,15 @@ def undo_turns(rows, drop=1):
     for index, row in enumerate(rows):
         if not isinstance(row, dict):
             continue
+        if generation is not None and row.get("generation") != generation:
+            continue
         turn_id = row.get("turn_id")
         if not isinstance(turn_id, str) or not turn_id:
             continue
         if row.get("role") == "user":
             users.setdefault(turn_id, (index, row))
-        elif row.get("role") == "assistant" and turn_id in users:
+        elif (row.get("role") == "assistant" and turn_id in users
+              and _terminal_success(row)):
             user_index, user = users.pop(turn_id)
             pairs.append((user_index, user, row))
     # Turn order is user-row order, not assistant-completion order: a late
@@ -625,21 +640,46 @@ def undo(name, new_name, drop=1, timeout=DEFAULT_WAIT):
     """
     state = call("status", name)
     info = verify_lane(state)
+    if (state.get("status") != "idle" or state.get("current_turn_id")
+            or state.get("queue_length")):
+        raise CallError("undo source session is not idle; snapshot would be unstable",
+                        error_class="lane_blocked", name=name)
     path = session_dir(name)
-    rows = []
+    rows, malformed = [], 0
     transcript = path / "transcript.jsonl"
     if transcript.is_file():
-        for line in transcript.read_text(encoding="utf-8").splitlines():
+        # One read = one snapshot; malformed lines fail closed, never skip.
+        for line in transcript.read_bytes().decode("utf-8").splitlines():
+            if not line.strip():
+                continue
             try:
                 rows.append(json.loads(line))
             except ValueError:
-                continue
-    kept, dropped = undo_turns(rows, drop)
+                malformed += 1
+    if malformed:
+        raise CallError(f"undo transcript has {malformed} malformed line(s); refusing",
+                        error_class="lane_blocked", name=name)
+    kept, dropped = undo_turns(rows, drop, generation=state.get("generation"))
+    # Re-verify the source did not move under the snapshot.
+    state2 = call("status", name)
+    info2 = verify_lane(state2)
+    if (info2["lane_instance"] != info["lane_instance"]
+            or state2.get("generation") != state.get("generation")
+            or state2.get("turns_completed") != state.get("turns_completed")
+            or state2.get("status") != "idle"):
+        raise CallError("undo source changed during snapshot; retry",
+                        error_class="lane_blocked", name=name)
     spawned = spawn(info["role"], new_name, state["cwd"], info["permission"],
                     timeout, info["permission_scope"])
     try:
         out = send(new_name, undo_seed_prompt(kept, dropped), None, True, timeout,
                    info["role"], spawned["lane_instance"])
+        result = out.get("result") or {}
+        if (out.get("completed_successfully") is not True
+                or result.get("stopReason") != "end_turn"
+                or str(result.get("text", "")).strip() != "UNDO-SEED-ACK"):
+            raise CallError("undo seed did not complete with UNDO-SEED-ACK",
+                            error_class="seed_failed", seed_result=result)
     except Exception as exc:
         # Never leave an unreported live fork behind a failed seed send.
         try:
