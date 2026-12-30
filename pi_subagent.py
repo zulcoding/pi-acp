@@ -23,7 +23,8 @@ _dont_write_bytecode = sys.dont_write_bytecode
 try:
     sys.dont_write_bytecode = True
     from acp import SAME_SESSION_PROOFS, redact_diagnostic, redact_secrets
-    from acp_session import send_wait_limit, session_dir, validate_private_dir
+    from acp_session import (inspect_transcript, send_wait_limit, session_dir,
+                             validate_private_dir)
 finally:
     sys.dont_write_bytecode = _dont_write_bytecode
 
@@ -583,11 +584,11 @@ def undo_turns(rows, drop=1, generation=None):
     for index, row in enumerate(rows):
         if not isinstance(row, dict):
             raise ValueError(f"transcript row {index} is not an object")
-        if generation is not None and row.get("generation") != generation:
-            continue
         role = row.get("role")
         if role not in ("user", "assistant"):
             continue
+        if generation is not None and row.get("generation") != generation:
+            raise ValueError(f"transcript row {index} generation mismatch")
         turn_id = row.get("turn_id")
         if not isinstance(turn_id, str) or not turn_id:
             raise ValueError(f"transcript row {index} has invalid turn_id")
@@ -682,6 +683,11 @@ def undo(name, new_name, drop=1, timeout=DEFAULT_WAIT, allow_active_reseed=False
     if malformed:
         raise CallError(f"undo transcript has {malformed} malformed line(s); refusing",
                         error_class="lane_blocked", name=name)
+    report = inspect_transcript(rows, expected_generation=state.get("generation"))
+    if (not report["history_consistent"] or report["pending"] > 1
+            or report["completed"] != state.get("turns_completed")):
+        raise CallError("undo transcript does not reconcile with source state; refusing",
+                        error_class="lane_blocked", name=name, history_report=report)
     try:
         kept, dropped = undo_turns(rows, drop, generation=state.get("generation"))
     except ValueError as exc:
@@ -701,6 +707,12 @@ def undo(name, new_name, drop=1, timeout=DEFAULT_WAIT, allow_active_reseed=False
     spawned = spawn(info["role"], new_name, state["cwd"], fork_permission,
                     timeout, fork_scope)
     try:
+        # Effective fork permission from the adapter audit, before seeding.
+        if (spawned.get("permission") != fork_permission
+                or spawned.get("permission_scope") != fork_scope
+                or spawned.get("lane_verified") is not True):
+            raise CallError("undo fork permission not verified before seed",
+                            error_class="lane_blocked", spawned=spawned)
         out = send(new_name, undo_seed_prompt(kept, dropped), None, True, timeout,
                    info["role"], spawned["lane_instance"])
         result = out.get("result") or {}

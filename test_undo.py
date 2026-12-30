@@ -60,7 +60,7 @@ class UndoTurns(unittest.TestCase):
     def test_undo_send_failure_closes_fork(self):
         with patch.object(ps,"call",return_value=STATE), patch.object(ps,"verify_lane",return_value=INFO), \
              patch.object(ps,"session_dir") as sd, \
-             patch.object(ps,"spawn",return_value={"lane_instance":"i1"}), \
+             patch.object(ps,"spawn",return_value={"lane_instance":"i1","permission":"deny","permission_scope":"all","lane_verified":True}), \
              patch.object(ps,"send",side_effect=ps.CallError("seed failed")), \
              patch.object(ps,"close_spawned",return_value={"ok":True}) as cl:
             mock_transcript(sd)
@@ -79,7 +79,7 @@ class UndoTurns(unittest.TestCase):
         bad={"completed_successfully":True,"result":{"stopReason":"end_turn","text":"doing stuff"}}
         with patch.object(ps,"call",return_value=STATE), patch.object(ps,"verify_lane",return_value=INFO), \
              patch.object(ps,"session_dir") as sd, \
-             patch.object(ps,"spawn",return_value={"lane_instance":"i1"}), \
+             patch.object(ps,"spawn",return_value={"lane_instance":"i1","permission":"deny","permission_scope":"all","lane_verified":True}), \
              patch.object(ps,"send",return_value=bad), \
              patch.object(ps,"close_spawned",return_value={"ok":True}) as cl:
             mock_transcript(sd)
@@ -99,16 +99,26 @@ class UndoTurns(unittest.TestCase):
         for opt_in,expected in ((False,"deny"),(True,"allow")):
             with patch.object(ps,"call",return_value=STATE), patch.object(ps,"verify_lane",return_value=info), \
                  patch.object(ps,"session_dir") as sd, \
-                 patch.object(ps,"spawn",return_value={"lane_instance":"i1"}) as sp, \
+                 patch.object(ps,"spawn",side_effect=lambda r,n,c,perm,t,scope: {"lane_instance":"i1","permission":perm,"permission_scope":scope,"lane_verified":True}) as sp, \
                  patch.object(ps,"send",return_value=ack):
                 mock_transcript(sd)
                 out=ps.undo("old","new",1,60,allow_active_reseed=opt_in)
             self.assertEqual(sp.call_args[0][3],expected)
             self.assertEqual(out["fork_permission"],expected)
+    def test_generation_mismatch_and_reconciliation_refused(self):
+        rows=ROWS+[{**U("t9","old"),"generation":"g0"}]
+        with self.assertRaises(ValueError):
+            ps.undo_turns(rows,1,generation="g1")
+        with patch.object(ps,"call",return_value={**STATE,"turns_completed":5}), \
+             patch.object(ps,"verify_lane",return_value=INFO), \
+             patch.object(ps,"session_dir") as sd:
+            mock_transcript(sd)
+            with self.assertRaises(ps.CallError):
+                ps.undo("old","new",1,60)
     def test_undo_forks_same_lane(self):
         ack={"completed_successfully":True,"result":{"stopReason":"end_turn","text":"UNDO-SEED-ACK"}}
         with patch.object(ps,"call",return_value=STATE), patch.object(ps,"verify_lane",return_value=INFO), \
-             patch.object(ps,"session_dir") as sd, patch.object(ps,"spawn",return_value={"lane_instance":"i1"}) as sp, \
+             patch.object(ps,"session_dir") as sd, patch.object(ps,"spawn",return_value={"lane_instance":"i1","permission":"deny","permission_scope":"all","lane_verified":True}) as sp, \
              patch.object(ps,"send",return_value=ack) as se:
             mock_transcript(sd)
             out=ps.undo("old","new",1,60)
