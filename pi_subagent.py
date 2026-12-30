@@ -557,6 +557,76 @@ def run(role, name, cwd, permission, prompt, file, timeout, close, max_resumes=0
     return out
 
 
+def undo_turns(rows, drop=1):
+    """Completed (user, assistant) turn pairs minus the last `drop` turns.
+
+    Pure transcript selection for fork-replay undo: only turns with both a
+    user row and a terminal assistant row count, in transcript order.
+    """
+    if drop < 1:
+        raise ValueError("drop must be >= 1")
+    users, pairs = {}, []
+    for row in rows:
+        if not isinstance(row, dict) or not row.get("turn_id"):
+            continue
+        if row.get("role") == "user":
+            users.setdefault(row["turn_id"], row)
+        elif row.get("role") == "assistant" and row["turn_id"] in users:
+            pairs.append((users.pop(row["turn_id"]), row))
+    if drop > len(pairs):
+        raise ValueError(f"cannot undo {drop} turn(s); only {len(pairs)} completed")
+    return pairs[:-drop], pairs[-drop:]
+
+
+def undo_seed_prompt(kept, dropped):
+    """Seed a forked session with kept history as context, never as actions."""
+    lines = [
+        "This session was forked by undo: the last "
+        f"{len(dropped)} turn(s) of the previous session were removed after a "
+        "provider rejection or a bad turn. The kept history below is context "
+        "only. Do NOT redo tool actions or side effects from it; verify current "
+        "state before any mutating action. Wait for the next instruction.",
+        "",
+    ]
+    for user, assistant in kept:
+        lines.append(f"[user] {user.get('text', '')}")
+        lines.append(f"[assistant] {assistant.get('text', '')}")
+        lines.append("")
+    if not kept:
+        lines.append("(no kept turns; this is a fresh start)")
+    return "\n".join(lines)
+
+
+def undo(name, new_name, drop=1, timeout=DEFAULT_WAIT):
+    """Fork `name` into `new_name` without its last `drop` completed turns.
+
+    The adapter cannot rewind Pi context, so undo is fork + seed: a new
+    lane-verified session in the same cwd/role/permission receives the kept
+    transcript as one context prompt. History is rebilled as input; tool
+    actions are never replayed. The source session is left untouched.
+    """
+    state = call("status", name)
+    info = verify_lane(state)
+    path = session_dir(name)
+    rows = []
+    transcript = path / "transcript.jsonl"
+    if transcript.is_file():
+        for line in transcript.read_text(encoding="utf-8").splitlines():
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                continue
+    kept, dropped = undo_turns(rows, drop)
+    spawned = spawn(info["role"], new_name, state["cwd"], info["permission"],
+                    timeout, info["permission_scope"])
+    out = send(new_name, undo_seed_prompt(kept, dropped), None, True, timeout,
+               info["role"], spawned["lane_instance"])
+    return {"ok": True, "undone_from": name, "name": new_name,
+            "dropped_turns": [u.get("turn_id") for u, _ in dropped],
+            "kept_turns": len(kept), "rebilled_as_input": True,
+            "spawned": spawned, "seed_result": out.get("result")}
+
+
 def doctor_check(name, status, detail, remediation=None):
     row = dict(name=name, status=status, detail=detail)
     if remediation:
@@ -877,6 +947,12 @@ def main():
                    help="minimum startup wait; extended to the saved session timeout "
                         "so the launcher cleanup is never cut off")
 
+    p = sub.add_parser("undo", help="fork a session without its last completed turn(s); kept history is seeded as context, never replayed as actions")
+    p.add_argument("name")
+    p.add_argument("--to", required=True, help="new session name for the fork")
+    p.add_argument("--turns", type=positive, default=1, help="completed turns to drop (default 1)")
+    p.add_argument("--timeout", type=positive, default=DEFAULT_WAIT)
+
     for cmd in ("status", "close", "cancel"):
         p = sub.add_parser(cmd)
         p.add_argument("name")
@@ -906,6 +982,8 @@ def main():
                "completed_successfully": result.get("completed_successfully")}
     elif a.cmd == "run":
         out = run(a.role, a.name, a.cwd, a.permission, a.prompt, a.file, a.timeout, a.close, a.max_resumes or 0, a.permission_scope)
+    elif a.cmd == "undo":
+        out = undo(a.name, a.to, a.turns, a.timeout)
     elif a.cmd == "list":
         out = list_sessions(a.role)
     elif a.cmd == "resume":

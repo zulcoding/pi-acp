@@ -232,6 +232,18 @@ reason, but no row for it. First-turn result retrieval is unchanged: a
 failed first-turn row still returns normally, with or without opt-in.
 Omitting `--max-resumes` or setting it to `0` adds no continuation metadata.
 
+### Undo by fork-seed
+
+```sh
+python3 pi_subagent.py undo myproj-sol-1 --to myproj-sol-2 --turns 1
+```
+
+The adapter cannot rewind Pi context, so undo forks: a new lane-verified
+session (same role/cwd/permission) is seeded with the kept transcript minus
+the last `--turns` completed turns, as context only. Tool actions are never
+replayed, kept history is rebilled as input, and the source session is left
+untouched. Use it after a provider rejects a message and poisons a session.
+
 ## Safety properties
 
 - **Fail-closed lanes.** Spawn and every send re-verify role, agent, exact
