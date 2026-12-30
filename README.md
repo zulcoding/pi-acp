@@ -244,8 +244,10 @@ session (same role/cwd) is seeded with the kept transcript minus the last
 source session is left untouched. Use it after a provider rejects a
 message and poisons a session.
 
-By default the fork is spawned with permission `deny`, so the seed turn
-cannot execute tools whatever the source permission was. Kept history
+By default the fork is spawned with permission `deny` (permission-denied
+reseed): mediated tool requests are refused whatever the source
+permission was; the guarantee extends only to the adapter's permission
+mediation, not to unmediated side effects. Kept history
 still reaches the fork's model as a seed turn (nonce-delimited JSON,
 framed as untrusted data, acknowledgement-only) and could influence
 later turns, so only undo history you trust. `--allow-active-reseed` is

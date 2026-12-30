@@ -656,8 +656,9 @@ def undo(name, new_name, drop=1, timeout=DEFAULT_WAIT, allow_active_reseed=False
     """Fork `name` into `new_name` without its last `drop` completed turns.
 
     The adapter cannot rewind Pi context, so undo is fork + seed. By
-    default the fork is spawned with permission deny (non-executing seed:
-    tool requests are refused), whatever the source permission was.
+    default the fork is spawned with permission deny (permission-denied
+    reseed: mediated tool requests are refused; no guarantee beyond the
+    adapter's permission mediation), whatever the source permission was.
     allow_active_reseed=True is the explicit opt-in to inherit the source
     permission/scope, accepting that kept history is model-readable in an
     active session. History is rebilled as input; the source is untouched.

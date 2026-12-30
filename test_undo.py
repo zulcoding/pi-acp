@@ -115,6 +115,17 @@ class UndoTurns(unittest.TestCase):
             mock_transcript(sd)
             with self.assertRaises(ps.CallError):
                 ps.undo("old","new",1,60)
+    def test_fork_permission_mismatch_closes_before_seed(self):
+        spawned={"lane_instance":"i1","permission":"allow","permission_scope":"all","lane_verified":True}
+        with patch.object(ps,"call",return_value=STATE), patch.object(ps,"verify_lane",return_value=INFO), \
+             patch.object(ps,"session_dir") as sd, \
+             patch.object(ps,"spawn",return_value=spawned), \
+             patch.object(ps,"send") as se, \
+             patch.object(ps,"close_spawned",return_value={"ok":True}) as cl:
+            mock_transcript(sd)
+            with self.assertRaises(ps.CallError):
+                ps.undo("old","new",1,60)
+        se.assert_not_called(); cl.assert_called_once_with("new","i1")
     def test_undo_forks_same_lane(self):
         ack={"completed_successfully":True,"result":{"stopReason":"end_turn","text":"UNDO-SEED-ACK"}}
         with patch.object(ps,"call",return_value=STATE), patch.object(ps,"verify_lane",return_value=INFO), \
