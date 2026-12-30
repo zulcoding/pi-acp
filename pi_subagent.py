@@ -559,14 +559,15 @@ def run(role, name, cwd, permission, prompt, file, timeout, close, max_resumes=0
 
 
 def _terminal_success(row):
-    """Assistant row is a verified successful terminal outcome."""
-    if row.get("stopReason") not in ("end_turn", "max_tokens"):
-        return False
-    if row.get("error") not in (None, "None", ""):
-        return False
-    if row.get("outcome") not in (None, "completed"):
-        return False
-    return row.get("completed_successfully") in (None, True, "True")
+    """Assistant row is a verified successful terminal outcome.
+
+    Affirmative evidence only: end_turn (max_tokens is incomplete), no
+    error, outcome completed, completed_successfully true.
+    """
+    return (row.get("stopReason") == "end_turn"
+            and row.get("error") in (None, "None", "")
+            and row.get("outcome") == "completed"
+            and row.get("completed_successfully") in (True, "True"))
 
 
 def undo_turns(rows, drop=1, generation=None):
@@ -578,21 +579,41 @@ def undo_turns(rows, drop=1, generation=None):
     """
     if drop < 1:
         raise ValueError("drop must be >= 1")
-    users, pairs = {}, []
+    users, pairs, seen_users, seen_assistants = {}, [], set(), set()
     for index, row in enumerate(rows):
         if not isinstance(row, dict):
-            continue
+            raise ValueError(f"transcript row {index} is not an object")
         if generation is not None and row.get("generation") != generation:
+            continue
+        role = row.get("role")
+        if role not in ("user", "assistant"):
             continue
         turn_id = row.get("turn_id")
         if not isinstance(turn_id, str) or not turn_id:
-            continue
-        if row.get("role") == "user":
-            users.setdefault(turn_id, (index, row))
-        elif (row.get("role") == "assistant" and turn_id in users
-              and _terminal_success(row)):
-            user_index, user = users.pop(turn_id)
-            pairs.append((user_index, user, row))
+            raise ValueError(f"transcript row {index} has invalid turn_id")
+        if not isinstance(row.get("text"), str):
+            raise ValueError(f"transcript row {index} has invalid text")
+        if role == "user":
+            if turn_id in seen_users:
+                raise ValueError(f"duplicate user turn_id {turn_id}")
+            seen_users.add(turn_id)
+            users[turn_id] = (index, row)
+        else:
+            if turn_id in seen_assistants:
+                raise ValueError(f"duplicate assistant turn_id {turn_id}")
+            seen_assistants.add(turn_id)
+            if turn_id not in users:
+                raise ValueError(f"assistant turn_id {turn_id} has no user row")
+            if _terminal_success(row):
+                user_index, user = users.pop(turn_id)
+                pairs.append((user_index, user, row))
+    # A user turn with no successful terminal row is only tolerable as the
+    # single latest (pending/failed) turn; anything older means incomplete
+    # history and the snapshot cannot be trusted.
+    if users:
+        pending = sorted(users.values())
+        if len(pending) > 1 or (pairs and pending[0][0] < max(p[0] for p in pairs)):
+            raise ValueError("transcript has incomplete non-latest turn(s)")
     # Turn order is user-row order, not assistant-completion order: a late
     # terminal row must not make an older turn look like the latest one.
     pairs = [(user, assistant) for _, user, assistant in sorted(pairs)]
@@ -630,13 +651,15 @@ def undo_seed_prompt(kept, dropped):
     ])
 
 
-def undo(name, new_name, drop=1, timeout=DEFAULT_WAIT):
+def undo(name, new_name, drop=1, timeout=DEFAULT_WAIT, allow_active_reseed=False):
     """Fork `name` into `new_name` without its last `drop` completed turns.
 
-    The adapter cannot rewind Pi context, so undo is fork + seed: a new
-    lane-verified session in the same cwd/role/permission receives the kept
-    transcript as one context prompt. History is rebilled as input; tool
-    actions are never replayed. The source session is left untouched.
+    The adapter cannot rewind Pi context, so undo is fork + seed. By
+    default the fork is spawned with permission deny (non-executing seed:
+    tool requests are refused), whatever the source permission was.
+    allow_active_reseed=True is the explicit opt-in to inherit the source
+    permission/scope, accepting that kept history is model-readable in an
+    active session. History is rebilled as input; the source is untouched.
     """
     state = call("status", name)
     info = verify_lane(state)
@@ -659,7 +682,11 @@ def undo(name, new_name, drop=1, timeout=DEFAULT_WAIT):
     if malformed:
         raise CallError(f"undo transcript has {malformed} malformed line(s); refusing",
                         error_class="lane_blocked", name=name)
-    kept, dropped = undo_turns(rows, drop, generation=state.get("generation"))
+    try:
+        kept, dropped = undo_turns(rows, drop, generation=state.get("generation"))
+    except ValueError as exc:
+        raise CallError(f"undo transcript invalid: {exc}",
+                        error_class="lane_blocked", name=name) from exc
     # Re-verify the source did not move under the snapshot.
     state2 = call("status", name)
     info2 = verify_lane(state2)
@@ -669,8 +696,10 @@ def undo(name, new_name, drop=1, timeout=DEFAULT_WAIT):
             or state2.get("status") != "idle"):
         raise CallError("undo source changed during snapshot; retry",
                         error_class="lane_blocked", name=name)
-    spawned = spawn(info["role"], new_name, state["cwd"], info["permission"],
-                    timeout, info["permission_scope"])
+    fork_permission = info["permission"] if allow_active_reseed else "deny"
+    fork_scope = info["permission_scope"] if allow_active_reseed else "all"
+    spawned = spawn(info["role"], new_name, state["cwd"], fork_permission,
+                    timeout, fork_scope)
     try:
         out = send(new_name, undo_seed_prompt(kept, dropped), None, True, timeout,
                    info["role"], spawned["lane_instance"])
@@ -695,6 +724,8 @@ def undo(name, new_name, drop=1, timeout=DEFAULT_WAIT):
     return {"ok": True, "undone_from": name, "name": new_name,
             "dropped_turns": [u.get("turn_id") for u, _ in dropped],
             "kept_turns": len(kept), "rebilled_as_input": True,
+            "fork_permission": fork_permission,
+            "allow_active_reseed": allow_active_reseed,
             "spawned": spawned, "seed_result": out.get("result")}
 
 
@@ -1018,10 +1049,13 @@ def main():
                    help="minimum startup wait; extended to the saved session timeout "
                         "so the launcher cleanup is never cut off")
 
-    p = sub.add_parser("undo", help="fork a session without its last completed turn(s); kept history is seeded as context, never replayed as actions")
+    p = sub.add_parser("undo", help="fork a session without its last completed turn(s); fork is permission-deny by default")
     p.add_argument("name")
     p.add_argument("--to", required=True, help="new session name for the fork")
     p.add_argument("--turns", type=positive, default=1, help="completed turns to drop (default 1)")
+    p.add_argument("--allow-active-reseed", action="store_true",
+                   help="opt in: fork inherits source permission instead of deny; "
+                        "kept history is model-readable in an active session")
     p.add_argument("--timeout", type=positive, default=DEFAULT_WAIT)
 
     for cmd in ("status", "close", "cancel"):
@@ -1054,7 +1088,7 @@ def main():
     elif a.cmd == "run":
         out = run(a.role, a.name, a.cwd, a.permission, a.prompt, a.file, a.timeout, a.close, a.max_resumes or 0, a.permission_scope)
     elif a.cmd == "undo":
-        out = undo(a.name, a.to, a.turns, a.timeout)
+        out = undo(a.name, a.to, a.turns, a.timeout, a.allow_active_reseed)
     elif a.cmd == "list":
         out = list_sessions(a.role)
     elif a.cmd == "resume":

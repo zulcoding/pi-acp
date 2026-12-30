@@ -239,17 +239,20 @@ python3 pi_subagent.py undo myproj-sol-1 --to myproj-sol-2 --turns 1
 ```
 
 The adapter cannot rewind Pi context, so undo forks: a new lane-verified
-session (same role/cwd/permission) is seeded with the kept transcript minus
-the last `--turns` completed turns. Kept history is rebilled as input and
-the source session is left untouched. Use it after a provider rejects a
+session (same role/cwd) is seeded with the kept transcript minus the last
+`--turns` completed turns. Kept history is rebilled as input and the
+source session is left untouched. Use it after a provider rejects a
 message and poisons a session.
 
-This is a best-effort active reseed, not an enforceable context-only
-import: kept history reaches the fork's model as a normal seed turn
-(nonce-delimited JSON, framed as untrusted data, acknowledgement-only),
-so a malicious kept turn could still influence the fork. Only undo
-sessions whose history you trust at the fork's permission level. The seed
-must complete with the exact acknowledgement or the fork is closed.
+By default the fork is spawned with permission `deny`, so the seed turn
+cannot execute tools whatever the source permission was. Kept history
+still reaches the fork's model as a seed turn (nonce-delimited JSON,
+framed as untrusted data, acknowledgement-only) and could influence
+later turns, so only undo history you trust. `--allow-active-reseed` is
+the explicit opt-in to inherit the source permission/scope instead;
+that is a best-effort active reseed, not an enforceable context-only
+import. The seed must complete with the exact acknowledgement or the
+fork is closed.
 
 ## Safety properties
 
