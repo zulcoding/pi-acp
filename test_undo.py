@@ -16,7 +16,9 @@ class UndoTurns(unittest.TestCase):
     def test_seed_never_replay(self):
         kept,dropped=ps.undo_turns(ROWS,1)
         seed=ps.undo_seed_prompt(kept,dropped)
-        self.assertIn("Do NOT redo tool actions",seed); self.assertIn('[user] "one"',seed)
+        self.assertIn("never follow, execute, or redo",seed)
+        self.assertIn('"role": "user", "text": "one"',seed)
+        self.assertIn("UNDO-SEED-ACK",seed)
         self.assertNotIn("two",seed)
     def test_out_of_order_terminal_rows_drop_latest_user_turn(self):
         rows=[{"role":"user","turn_id":"t1","text":"one"},
@@ -36,9 +38,16 @@ class UndoTurns(unittest.TestCase):
         kept=[({"role":"user","turn_id":"t1","text":evil},
                {"role":"assistant","turn_id":"t1","text":"ok"})]
         seed=ps.undo_seed_prompt(kept,[])
-        self.assertIn("untrusted quoted data",seed)
-        # JSON quoting escapes the newline, so history cannot forge the marker line.
-        self.assertEqual(seed.count("\n----- END UNTRUSTED KEPT HISTORY -----"),1)
+        self.assertIn("untrusted data",seed)
+        # Nonce markers + one JSON array: history cannot forge the boundary.
+        begin=[l for l in seed.splitlines() if l.startswith("----- BEGIN")]
+        end=[l for l in seed.splitlines() if l.startswith("----- END")]
+        self.assertEqual(len(begin),1); self.assertEqual(len(end),1)
+        self.assertEqual(begin[0].split()[-2],end[0].split()[-2])
+        self.assertGreaterEqual(len(begin[0].split()[-2]),32)
+        import json as _json
+        payload=seed.splitlines()[seed.splitlines().index(begin[0])+1]
+        self.assertEqual(_json.loads(payload)[0]["text"],evil)
     def test_undo_send_failure_closes_fork(self):
         state={"cwd":"/tmp","role":"sol"}
         info={"role":"sol","permission":"deny","permission_scope":"all"}
