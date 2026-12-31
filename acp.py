@@ -582,17 +582,20 @@ class ACPClient:
             self._coalesce = None
             self._emit_locked(kind, data)
 
-    def _release_pem_tails_locked(self):
+    def _release_pem_tails_locked(self, except_kind=None):
         # Emit held fragments before an intervening event so global event
-        # order is preserved. The fragment stays in state (marked emitted)
-        # so a delimiter split across that event is still recognized; the
-        # next delta strips the already-emitted prefix from its output.
+        # order is preserved. The fragment stays in state (emitted prefix
+        # length tracked) so a delimiter split across that event is still
+        # recognized; the next delta strips the emitted prefix.
         for kind, state in getattr(self, '_pem_state', {}).items():
-            if state['tail'] and not state['open'] and not state.get('emitted'):
+            if kind == except_kind or state['open']:
+                continue
+            pending = state['tail'][state.get('emitted_len', 0):]
+            if pending:
                 update = 'agent_message_chunk' if kind == 'message' else 'agent_thought_chunk'
                 self._emit_locked(kind, {'sessionUpdate': update,
-                                         'content': {'type': 'text', 'text': state['tail']}})
-                state['emitted'] = True
+                                         'content': {'type': 'text', 'text': pending}})
+                state['emitted_len'] = len(state['tail'])
 
     def flush_events(self):
         with self.event_lock:
@@ -605,11 +608,14 @@ class ACPClient:
 
     def _scrub_pem_stream(self, text, kind):
         state = self.__dict__.setdefault('_pem_state', {}).setdefault(
-            kind, {'open': False, 'tail': '', 'emitted': False})
-        emitted_tail = state['tail'] if state.get('emitted') else ''
+            kind, {'open': False, 'tail': '', 'emitted_len': 0})
+        emitted = state['tail'][:state.get('emitted_len', 0)]
         result = self._scrub_pem_stream_inner(text, kind, state)
-        if emitted_tail and result.startswith(emitted_tail):
-            result = result[len(emitted_tail):]
+        if emitted and result.startswith(emitted):
+            result = result[len(emitted):]
+        # A newly held tail may extend the emitted prefix; keep tracking
+        # how much of it is already in the log so it is never re-emitted.
+        state['emitted_len'] = len(emitted) if state['tail'].startswith(emitted) and emitted else 0
         return result
 
     def _scrub_pem_stream_inner(self, text, kind, state):
@@ -625,7 +631,6 @@ class ACPClient:
         """
         text = state['tail'] + text
         state['tail'] = ''
-        state['emitted'] = False
         if state['open']:
             end = _PEM_END.search(text)
             if end is None:
@@ -676,6 +681,12 @@ class ACPClient:
                 self._release_pem_tails_locked()
                 self._emit_locked(kind, data)
                 return
+            # Switching text streams: flush the other kind's buffer and
+            # release its held fragment first, preserving global order.
+            buf = getattr(self, '_coalesce', None)
+            if buf is not None and buf[0] != kind:
+                self._flush_coalesce_locked()
+            self._release_pem_tails_locked(except_kind=kind)
             text = self._scrub_pem_stream(text, kind)
             # Split oversize deltas at codepoint boundaries so no buffered
             # frame ever exceeds the byte bound; order/reassembly preserved.

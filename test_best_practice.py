@@ -210,6 +210,27 @@ class TestRedact(unittest.TestCase):
         out = buf.getvalue()
         self.assertNotIn('MARKERKEYELEVEN', out)
         self.assertIn('done', out)
+        # Global order across text-stream switches.
+        buf.truncate(0); buf.seek(0)
+        c._emit('message', delta('pre-'))
+        c._emit('thought', delta('checking'))
+        c._emit('message', delta('flight'))
+        c.flush_events()
+        rows = [(json.loads(line)['type'], json.loads(line)['data']['content']['text'])
+                for line in buf.getvalue().splitlines()]
+        self.assertEqual(rows, [('message', 'pre'), ('message', '-'),
+                                ('thought', 'checking'), ('message', 'flight')])
+        # Already-emitted suffix extended by later deltas is not duplicated.
+        buf.truncate(0); buf.seek(0)
+        c._emit('message', delta('Summary\n-'))
+        c._emit('usage', {'sessionUpdate': 'usage_update', 'used': 3})
+        c._emit('message', delta('--'))
+        c._emit('message', delta('\nFirst line'))
+        c.flush_events()
+        rows = [json.loads(line) for line in buf.getvalue().splitlines()]
+        self.assertEqual(''.join(r['data']['content']['text'] for r in rows
+                                 if r['type'] == 'message'),
+                         'Summary\n---\nFirst line')
 class TestCiWorkflowHardening(unittest.TestCase):
     def test_actions_pinned_permissions_readonly_doctor_unmasked(self):
         workflow = (Path(__file__).resolve().parent / '.github' / 'workflows' / 'ci.yml').read_text(encoding='utf-8')
