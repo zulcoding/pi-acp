@@ -1076,6 +1076,46 @@ class SessionTests(unittest.TestCase):
 
 
 class WorkerTests(unittest.TestCase):
+    def test_category_thought_alias_conflict_requires_new_snapshot(self):
+        from acp import ACPClient, PromptBlocked
+
+        model, thought = acp_session.PI_ROLES['sol']
+        other = 'low' if thought != 'low' else 'high'
+        client = ACPClient('pi', {}, io.StringIO(), thought_level=thought)
+        client.session_id = 's1'
+        audit = dict(effective=model, model_verified=True, thought_option_id='effort',
+                     thought_option_ids=['effort'], thought_level_effective=thought, thought_level_verified=True)
+        client.session_model = audit
+        session = Session(None, client, dict(role='sol', agent='pi', model_requested=model,
+                          model_effective=model, model_verified=True, model_audit=audit,
+                          thought_level_requested=thought, permission='deny', sessionId='s1'), io.StringIO())
+
+        def update(kind, **data):
+            client._handle_notification(dict(method='session/update', params=dict(sessionId='s1',
+                                        update=dict(sessionUpdate=kind, **data))))
+
+        def snapshot(effort, thinking, category=True):
+            alias = dict(id='thinking', currentValue=thinking)
+            if category:
+                alias['category'] = 'thought_level'
+            update('config_option_update', configOptions=[dict(id='model', currentValue=model),
+                   dict(id='effort', currentValue=effort), alias])
+
+        update('usage_update', used=1000, size=272000)
+        snapshot(other, other)
+        self.assertFalse(session.lane_status()['verified'])
+        for _ in range(2):
+            update('current_mode_update', currentModeId=thought)
+            self.assertFalse(session.lane_status()['verified'])
+            with self.assertRaises(PromptBlocked) as raised:
+                session.reserve_dispatch('not sent', client.config_snapshot(), client.usage_snapshot())
+            self.assertEqual(raised.exception.stop, 'lane_blocked')
+        snapshot(thought, other, category=False)
+        self.assertFalse(session.lane_status()['verified'])
+        snapshot(thought, thought)
+        self.assertTrue(session.lane_status()['verified'])
+        self.assertEqual(session.reserve_dispatch('allowed', client.config_snapshot(), client.usage_snapshot())['seq'], 1)
+
     def test_lane_status_requires_explicit_thought_identity_and_agreeing_aliases(self):
         model, thought = acp_session.PI_ROLES['sol']
         audit = dict(effective=model, model_verified=True, thought_level_effective=thought,

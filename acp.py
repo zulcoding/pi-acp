@@ -198,13 +198,29 @@ _PEM_OVERLIMIT_END = re.compile(r'-----END [A-Z0-9 ]{25,}\Z')
 # (payload "{}" is "e30"), so only exclude dotted noise like "eyJ1.2.3".
 # Header prefixes cover '{"', '{ "' and '{\n"' JSON spellings.
 _JWT = re.compile(r'\b(?:eyJ|eyAi|ewoi|ewog)[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{2,}(?![A-Za-z0-9_-])')
+_CREDENTIAL_ASSIGNMENT = rf'''(?:(?:\b|(?<=_)){_SCALAR_SECRET_ASSIGNMENT}|\b{_HEADER_FIELD}["']?\s*[:=])'''
 _CREDENTIAL_TAIL = re.compile(rf'''(?ix)
-    (?: (?:\b|(?<=_)){_SCALAR_SECRET_ASSIGNMENT}
-      | \b(?:{_HEADER_FIELD}["']?\s*[:=]|authorization|api[-_ ]?key|cookie|token|password|secret|credential)
+    (?: {_CREDENTIAL_ASSIGNMENT}
+      | \b(?:authorization|api[-_ ]?key|cookie|token|password|secret|credential)
     )\s*(?:(?:bearer|basic)\s*)?\Z
 ''')
-_CREDENTIAL_CONTINUATION = re.compile(r'^\s*\S[^\r\n]*')
-_AUTH_SCHEME_ONLY = re.compile(r'\s*(?:bearer|basic)\s*', re.I)
+_CREDENTIAL_START = re.compile(rf'(?ix){_CREDENTIAL_ASSIGNMENT}|\bbearer[ \t]+')
+_CREDENTIAL_CARRY = 128
+
+
+def _may_start_credential(text):
+    # Scan the full delta: the label can be far from the end of a long
+    # first fragment. A newline is not a reliable end for structured values.
+    return (_CREDENTIAL_START.search(text) is not None
+            or _CREDENTIAL_TAIL.search(text[-2 * _CREDENTIAL_CARRY:]) is not None)
+
+
+def _credential_prefix_at_boundary(joined, start):
+    # A label may begin at a preserved delta boundary in the bounded carry.
+    end = start + 2 * _CREDENTIAL_CARRY
+    candidate = joined[start:end]
+    return (_CREDENTIAL_START.match(candidate) is not None
+            or (end >= len(joined) and _CREDENTIAL_TAIL.fullmatch(candidate) is not None))
 
 
 def _redact_non_pem(text):
@@ -800,17 +816,25 @@ class ACPClient:
                     self._text_run_raw.extend(raw)
                     if not self._text_run_unsafe:
                         self._text_run_unsafe = _redact_non_pem(text) != text
+            if kind not in self._credential_pending and text:
+                # Joining can erase a delta's leading word boundary. Check
+                # the original delta, the joined text, and starts of deltas
+                # still in the bounded carry (for a label spanning deltas).
+                prior, boundaries = label_tail.pop(kind, ('', ()))
+                joined = prior + text
+                if (_may_start_credential(text) or (prior and _may_start_credential(joined))
+                        or any(_credential_prefix_at_boundary(joined, i) for i in boundaries)):
+                    self._credential_pending.add(kind)
+                else:
+                    cut = max(0, len(joined) - _CREDENTIAL_CARRY)
+                    label_tail[kind] = (joined[cut:], tuple(i - cut for i in (*boundaries, len(prior)) if i >= cut))
+            # Once a value may be streaming, only the turn boundary is a
+            # reliable reset. Mask before PEM handling so a held delimiter
+            # fragment cannot bypass masking at an intervening event.
+            if kind in self._credential_pending and text.strip():
+                text = _REDACTED
             if kind in ('message', 'thought'):
                 text = self._scrub_pem_stream(text, kind)
-            # Keep only a bounded suffix to recognize labels split across
-            # deltas separated by non-text events.
-            prior = label_tail.get(kind, '')
-            combined = (prior + content['text'])[-256:]
-            if _CREDENTIAL_TAIL.search(combined):
-                self._credential_pending.add(kind)
-            label_tail[kind] = combined[-128:]
-            if kind in self._credential_pending and text.strip():
-                text = _CREDENTIAL_CONTINUATION.sub(_REDACTED, text, count=1)
             if self._text_overflow:
                 return
             encoded = text.encode()

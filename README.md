@@ -320,8 +320,10 @@ than argv; failed-seed diagnostics omit transcript and result text.
   offers multiple `allow_once` choices, none is approved.
 - **Event log coalescing + loud adapter failure:** contiguous text deltas
   are buffered until the run ends so credentials split across frames can
-  be redacted. Event frames are bounded (32 chunks / 8 KiB, order preserved);
-  runs beyond 64 frames are omitted. If the adapter exits, an explicit
+  be redacted. If a credential may continue, that text stream is masked
+  until the turn ends, even across intervening events. Event frames are
+  bounded (32 chunks / 8 KiB, order preserved); runs beyond 64 frames are
+  omitted. If the adapter exits, an explicit
   `adapter_exit` event is recorded and a mid-turn prompt fails as `adapter exited mid-turn`
   instead of hanging. `usage_update` context occupancy and the
   context cap are unchanged.

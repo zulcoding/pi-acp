@@ -197,6 +197,56 @@ class Coalesce(unittest.TestCase):
                 rows = [json.loads(line)['type'] for line in out.getvalue().splitlines()]
                 self.assertEqual(rows[:3], [kind, 'usage', 'plan'])
 
+    def test_original_delta_boundary_survives_joined_credential_check(self):
+        for kind in ('message', 'thought', 'user_message'):
+            with self.subTest(kind=kind):
+                c, out = client()
+                c._emit(kind, dict(content=dict(type='text', text='report')))
+                c._emit(kind, dict(content=dict(type='text', text='Authorization: Basic ')))
+                c._emit('plan', dict(entries=[]))
+                c._emit(kind, dict(content=dict(type='text', text='fixture-value')))
+                c.flush_events()
+                self.assertNotIn('fixture-value', out.getvalue())
+                rows = [json.loads(line) for line in out.getvalue().splitlines()]
+                self.assertEqual([row['type'] for row in rows], [kind, 'plan', kind])
+                self.assertEqual(rows[-1]['data']['content']['text'], '[redacted]')
+
+    def test_split_label_keeps_its_original_boundary_after_interleaving(self):
+        for kind in ('message', 'thought', 'user_message'):
+            with self.subTest(kind=kind):
+                c, out = client()
+                for text in ('report', 'Authoriz'):
+                    c._emit(kind, dict(content=dict(type='text', text=text)))
+                c._emit('usage', dict(used=1))
+                c._emit(kind, dict(content=dict(type='text', text='ation: Basic fixture-first')))
+                c._emit('plan', dict(entries=[]))
+                c._emit(kind, dict(content=dict(type='text', text='fixture-tail')))
+                c.flush_events()
+                self.assertNotIn('fixture-', out.getvalue())
+
+    def test_partial_values_keep_continuations_masked_across_events(self):
+        for kind in ('message', 'thought', 'user_message'):
+            for initial in ('access_token=first', 'Authorization: Basic first', 'OPENAI_API_KEY=first',
+                            'Authorization: Basic first' + 'x' * COALESCE_MAX_BYTES,
+                            'requestHeaders: {\n  Custom: "first\n'):
+                with self.subTest(kind=kind, label=initial.split('first')[0]):
+                    c, out = client()
+                    c._emit(kind, dict(content=dict(type='text', text=initial)))
+                    c._emit('plan', dict(entries=[]))
+                    c._emit(kind, dict(content=dict(type='text', text='fixture-tail')))
+                    c._emit('usage', dict(used=1))
+                    c._emit(kind, dict(content=dict(type='text', text='fixture-last-')))
+                    c._emit('plan', dict(entries=[]))
+                    c.flush_events()
+                    c._emit(kind, dict(content=dict(type='text', text='safe next turn')))
+                    c.flush_events()
+                    for marker in ('first', 'fixture-tail', 'fixture-last'):
+                        self.assertNotIn(marker, out.getvalue())
+                    rows = [json.loads(line) for line in out.getvalue().splitlines()]
+                    self.assertEqual([row['type'] for row in rows],
+                                     [kind, 'plan', kind, 'usage', kind, 'plan', kind])
+                    self.assertEqual(rows[-1]['data']['content']['text'], 'safe next turn')
+
     def test_prefixed_token_values_across_plan_events_are_redacted(self):
         for kind in ('message', 'thought', 'user_message'):
             for label in ('access_token', 'refresh_token', 'auth_token'):
