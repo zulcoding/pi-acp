@@ -39,6 +39,10 @@ class TestRedact(unittest.TestCase):
                          'auth failed for [redacted] retry')
         # Short dotted tokens are not JWT-shaped; leave them readable.
         self.assertEqual(redact_diagnostic('version eyJ1.2.3 noted'), 'version eyJ1.2.3 noted')
+        # Small claim sets are still valid signed JWTs (payload "{}" = e30).
+        small = 'eyJhbGciOiJIUzI1NiJ9.e30.MARKERsignaturepart'
+        self.assertEqual(redact_diagnostic(f'auth failed for {small} retry'),
+                         'auth failed for [redacted] retry')
     def test_pem_private_key_redacted(self):
         pem = '-----BEGIN RSA PRIVATE KEY-----\nMARKERKEYMATERIAL\n-----END RSA PRIVATE KEY-----'
         self.assertEqual(redact_diagnostic(f'load failed:\n{pem}\ndone'),

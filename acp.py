@@ -169,7 +169,9 @@ def _redact_scalar(match):
 _PEM_PRIVATE_KEY = re.compile(
     r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)', re.S)
 _URL_USERINFO = re.compile(r'(://[^/:@\s\'"]+):[^/@\s\'"]+(@)')
-_JWT = re.compile(r'\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])')
+# Segment floors stay low: valid signed JWTs can carry tiny claim sets
+# (payload "{}" is "e30"), so only exclude dotted noise like "eyJ1.2.3".
+_JWT = re.compile(r'\beyJ[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{2,}(?![A-Za-z0-9_-])')
 
 
 def redact_diagnostic(text):
