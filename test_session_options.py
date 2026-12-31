@@ -1,6 +1,6 @@
 import io, json, queue, threading, unittest
 from types import SimpleNamespace
-from acp import ACPClient
+from acp import ACPClient, PromptBlocked
 OPTS=[dict(id='model',category='model',currentValue='opus',options=[dict(value='opus'),dict(value='sonnet')]),
       dict(id='effort',category='thought_level',currentValue='default',options=[dict(value='high'),dict(value='max')])]
 class T(unittest.TestCase):
@@ -175,7 +175,7 @@ class AtomicEvidence(unittest.TestCase):
 
  def test_both_effort_aliases_low_then_mode_high_stays_blocked_until_snapshot(self):
   c=ACPClient('pi',{},io.StringIO(),thought_level='high')
-  audit=dict(effective='gpt-6.2-sol',thought_option_id='effort')
+  audit=dict(effective='gpt-6.2-sol',thought_option_id='effort',thought_option_ids=['effort'])
   c.live_config={'model':'gpt-6.2-sol','effort':'high'}
   c._apply_config_update_locked(dict(sessionUpdate='config_option_update',configOptions=[
    dict(id='model',currentValue='gpt-6.2-sol'),dict(id='effort',currentValue='low'),
@@ -186,6 +186,96 @@ class AtomicEvidence(unittest.TestCase):
    dict(id='model',currentValue='gpt-6.2-sol'),dict(id='effort',currentValue='high'),
    dict(id='reasoning_effort',currentValue='high')]),audit)
   self.assertEqual(c.config_snapshot().get('effort'),'high')
+
+ def test_custom_thought_alias_survives_conflict_and_requires_full_snapshot(self):
+  c=ACPClient('pi',{},io.StringIO(),thought_level='high')
+  audit=dict(thought_option_id='effort', thought_option_ids=['effort'])
+  def snapshot(effort, alias=None, category=False):
+   options=[dict(id='model',currentValue='gpt-6.2-sol'),dict(id='effort',currentValue=effort)]
+   if alias is not None:
+    option=dict(id='thinking',currentValue=alias)
+    if category: option['category']='thought_level'
+    options.append(option)
+   c._apply_config_update_locked(dict(sessionUpdate='config_option_update',configOptions=options),audit)
+  def mode_high():
+   c._apply_config_update_locked(dict(sessionUpdate='current_mode_update',currentModeId='high'),audit)
+
+  snapshot('low','low',category=True)
+  mode_high()
+  with self.subTest(case='mode only changes canonical ID'):
+   self.assertEqual(c.config_snapshot(),{})
+  # Discover a new custom alias in an already-conflicting snapshot.
+  audit['thought_option_ids']=['effort']
+  snapshot('high','low',category=True)
+  mode_high()
+  with self.subTest(case='mode cannot repair conflicting snapshot'):
+   self.assertEqual(c.config_snapshot(),{})
+   c.session_model=audit
+   def unexpected_send(*args):
+    self.fail('inconsistent thought evidence reached the wire')
+   c._send=unexpected_send
+   with self.assertRaises(PromptBlocked): c.prompt_turn('not sent',10)
+  snapshot('high')
+  with self.subTest(case='subset cannot erase discovered alias'):
+   self.assertEqual(c.config_snapshot(),{})
+  snapshot('high','low')
+  mode_high()
+  with self.subTest(case='known alias is recognized without category'):
+   self.assertEqual(c.config_snapshot(),{})
+  snapshot('high','high')
+  self.assertEqual(c.config_snapshot().get('effort'),'high')
+  self.assertEqual(audit.get('thought_option_ids'),['effort','thinking'])
+
+ def test_discovery_ids_cannot_be_dropped_by_setup_or_setters(self):
+  model=dict(id='model',currentValue='gpt-6.2-sol')
+  effort=dict(id='effort',currentValue='high')
+  alias=dict(id='thinking',category='thought_level',currentValue='high')
+  for stage in ('pre-session','setup','model setter'):
+   with self.subTest(stage=stage):
+    c=ACPClient('pi',{},io.StringIO(),thought_level='high')
+    c.capabilities={'sessionCapabilities':{'options':{}}}
+    def request(m,p,t):
+     if m=='session/options':
+      return dict(configOptions=[effort,alias] if stage=='pre-session' else [effort])
+     if m=='session/new':
+      return dict(sessionId='s1',configOptions=[model,effort,alias] if stage=='setup' else [model,effort])
+     if p['configId']=='model' and stage=='model setter':
+      return dict(configOptions=[model,dict(effort,currentValue='low'),dict(alias,currentValue='low')])
+     return dict(configOptions=[model,effort])
+    c.request=request
+    with self.assertRaises(ValueError): c.new_session('/tmp','gpt-6.2-sol',30)
+    self.assertFalse(c.session_model.get('thought_level_verified'))
+
+ def test_duplicate_thought_discovery_with_conflicting_values_fails_closed(self):
+  c=ACPClient('pi',{},io.StringIO(),thought_level='high')
+  c.capabilities={'sessionCapabilities':{'options':{}}}
+  model=dict(id='model',currentValue='sonnet',options=[dict(value='sonnet')])
+  thought=dict(id='thinking',category='thought_level',currentValue='high',options=[dict(value='high')])
+  def request(m,p,t):
+   if m=='session/options':
+    return dict(configOptions=[model,thought,dict(id='thinking',currentValue='low')])
+   return dict(sessionId='s1',configOptions=[model,thought])
+  c.request=request
+  with self.assertRaises(ValueError): c.new_session('/tmp','sonnet',30)
+  self.assertFalse(c.session_model.get('thought_level_verified'))
+
+ def test_setup_replays_later_complete_snapshot_without_changing_canonical_id(self):
+  c=ACPClient('pi',{},io.StringIO(),thought_level='high')
+  c.capabilities={'sessionCapabilities':{'options':{}}}
+  options=[dict(id='model',currentValue='sonnet'),dict(id='effort',currentValue='high')]
+  def request(m,p,t):
+   if m=='session/options': return dict(configOptions=OPTS)
+   c._setup_updates.extend(dict(sessionUpdate='config_option_update',configOptions=cfg) for cfg in (
+    options+[dict(id='thinking',category='thought_level',currentValue='high')],
+    options,
+    options+[dict(id='thinking',currentValue='high')],
+   ))
+   return dict(sessionId='s1',configOptions=options)
+  c.request=request
+  c.new_session('/tmp','sonnet',30)
+  self.assertEqual(c.session_model['thought_option_id'],'effort')
+  self.assertEqual(c.session_model['thought_option_ids'],['effort','thinking'])
+  self.assertEqual(c.config_snapshot().get('thinking'),'high')
 
  def test_setter_response_and_conflicting_snapshot_batch_is_wire_ordered(self):
   c=ACPClient('pi',{},io.StringIO(),thought_level='high')
@@ -238,7 +328,7 @@ class AtomicEvidence(unittest.TestCase):
   c.request=lambda m,p,t: dict(configOptions=OPTS) if m=='session/options' else dict(
    sessionId='s1',configOptions=[dict(id='model',currentValue='sonnet'),dict(id='effort',currentValue='high')])
   c.new_session('/tmp','sonnet',30)
-  audit=dict(effective='sonnet',thought_option_id='effort')
+  audit=c.session_model
   c._apply_config_update_locked(dict(sessionUpdate='current_mode_update',currentModeId='high'),audit)
   self.assertEqual(c.config_snapshot().get('effort'),'high')
   c._apply_config_update_locked(dict(sessionUpdate='current_mode_update',currentModeId='low'),audit)

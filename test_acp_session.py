@@ -704,6 +704,18 @@ class SessionTests(unittest.TestCase):
         self.assertIn('lane verification failed', self.call('send', 'task', '--prompt', 'x', check=False).stderr)
         self.assertEqual((self.root / 'count').read_text(), '1')
 
+    def test_buffered_thought_alias_cannot_be_erased_by_setter_before_dispatch(self):
+        src = self.root / 'fake.py'
+        src.write_text(src.read_text().replace("    elif method == 'session/set_config_option':", """    elif method == 'session/set_config_option':
+        update('config_option_update', configOptions=config() + [
+            dict(id='thinking', category='thought_level', currentValue=review_thought)])"""))
+        self.addCleanup(self.call, 'close', 'task', check=False)
+        result = self.wrapper('run', 'sol', '--name', 'task', '--cwd', str(self.root),
+                              '--prompt', 'must not dispatch', '--timeout', '5')
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('thought options', result.stderr)
+        self.assertFalse((self.root / 'count').exists())
+
     def test_live_mode_conflict_blocks_next_prompt(self):
         self.start_sol()
         self.send('mode-drift', True)
@@ -1064,6 +1076,33 @@ class SessionTests(unittest.TestCase):
 
 
 class WorkerTests(unittest.TestCase):
+    def test_lane_status_requires_explicit_thought_identity_and_agreeing_aliases(self):
+        model, thought = acp_session.PI_ROLES['sol']
+        audit = dict(effective=model, model_verified=True, thought_level_effective=thought,
+                     thought_level_verified=True, thought_option_id='thought_level',
+                     thought_option_ids=['thought_level'])
+        state = dict(role='sol', agent='pi', model_requested=model, model_effective=model,
+                     model_verified=True, thought_level_requested=thought, permission='deny', model_audit=audit)
+        session = Session(None, Mock(permission='deny'), state, io.StringIO())
+        config = dict(model=model, thought_level=thought)
+        other = 'low' if thought != 'low' else 'high'
+        self.assertIs(session.lane_status(config)['verified'], True)
+        for label, identity, live in (
+            ('missing', None, config),
+            ('empty', '', config),
+            ('invalid type', ['thought_level'], config),
+            ('not a thought ID', 'unrelated', dict(config, unrelated=thought)),
+            ('builtin conflict', 'thought_level', dict(config, effort=other)),
+        ):
+            with self.subTest(case=label):
+                audit['thought_option_id'] = identity
+                self.assertIs(session.lane_status(live)['verified'], False)
+        audit.update(thought_option_id='thought_level', thought_option_ids=['thinking', 'thought_level'])
+        self.assertIs(session.lane_status(dict(config, thinking=thought))['verified'], True)
+        self.assertIs(session.lane_status(dict(config, thinking=other))['verified'], False)
+        self.assertIs(session.lane_status(config)['verified'], False)
+        self.assertIs(session.lane_status(None)['verified'], False)
+
     def test_terminal_persistence_failure_and_cleanup(self):
         client = Mock(reader_closed=False, close_ok=True)
         client.prompt_turn.return_value = ('end_turn', 'response')

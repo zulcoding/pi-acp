@@ -22,7 +22,7 @@ import uuid
 
 from acp import ACPClient, AdapterRPCError, PromptBlocked, SAME_SESSION_PROOFS, load_registry, redact_diagnostic
 from lane_policy import (CONTEXT_HEADROOM, MAX_TOKENS, PI_ROLES, SEND_WAIT_GRACE,
-                         continuation_prompt, valid_lane_permission)
+                         config_thought, continuation_prompt, valid_lane_permission)
 
 SCHEMA_VERSION = 1
 SILENCE_WARN = 120
@@ -446,10 +446,11 @@ class Session:
         model, thought = PI_ROLES[role]
         audit = self.state.get('model_audit') or {}
         if config is _CONFIG_UNREAD:
-            config = self.client.config_snapshot()
-        thought_id = audit.get('thought_option_id') or 'thought_level'
-        effective_model = audit.get('effective') if config is None else config.get('model')
-        effective_thought = audit.get('thought_level_effective') if config is None else config.get(thought_id)
+            # Read the live config and its alias registry under the same lock.
+            with self.client.lock:
+                return self.lane_status(self.client.live_config)
+        effective_model = config.get('model') if isinstance(config, dict) else None
+        effective_thought = config_thought(config, audit)
         verified = (self.state.get('agent') == 'pi' and self.state.get('model_requested') == model
                     and self.state.get('thought_level_requested') == thought
                     and self.state.get('model_effective') == model and audit.get('effective') == model

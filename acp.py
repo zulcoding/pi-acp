@@ -15,7 +15,8 @@ import tempfile
 import threading
 import time
 
-from lane_policy import MAX_TOKENS
+from lane_policy import (MAX_TOKENS, agreed_thought, config_thought, discover_thought_ids,
+                         is_thought_option, valid_thought_option_id)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REGISTRY = os.path.join(HERE, 'agents.json')
@@ -464,6 +465,7 @@ class ACPClient:
                     with self.lock:
                         if self.reader_closed or self.closing or self.prompt_active:
                             raise RuntimeError('adapter unavailable for prompt')
+                        self._check_thought_evidence_locked()
                         if dispatch_check is not None:
                             dispatch_check(self.live_config, self.last_usage)
                         # Once a write is attempted, even a partial write must be treated as dispatched.
@@ -475,16 +477,17 @@ class ACPClient:
                         self.answered.clear()
                         self.prompt_active, self.cancelling = True, False
                         self.prompt_deadline = deadline
-                        if dispatch_check is not None:
+                        if dispatch_check is not None or self.thought_level:
                             # Don't apply a config update between the check
                             # and dispatch. Bound the write under the lock.
                             self._send(message, min(deadline, time.monotonic() + 5))
-                    if dispatch_check is None:
+                    if dispatch_check is None and not self.thought_level:
                         self._send(message, min(deadline, time.monotonic() + 5) if cancelled is not None else deadline)
             elif steer_scope is not None:
                 with self.prompt_gate, self.lock:
                     if self.prompt_scope != steer_scope or not self._prompt_accepts_permission_locked():
                         return {'outcome': 'promptRequired'}
+                    self._check_thought_evidence_locked()
                     if dispatch_check is not None:
                         dispatch_check(self.live_config, self.last_usage)
                     self._send(message, min(deadline, time.monotonic() + 2))
@@ -1005,12 +1008,10 @@ class ACPClient:
                 vals.append(v.get('value'))
         return vals
 
-    @classmethod
-    def _thought_option(cls, options):
-        for c in options:
-            if c.get('category') == 'thought_level' or c.get('id') in ('thought_level', 'effort', 'reasoning', 'reasoning_effort'):
-                return c
-        return None
+    def _check_thought_evidence_locked(self):
+        # Also cover clients without a named Pi lane (e.g. acp.py run).
+        if self.thought_level and config_thought(self.live_config, self.session_model) is None:
+            raise PromptBlocked('lane_blocked', 'thought-option evidence is incomplete or inconsistent')
 
     def probe_session_options(self, cwd, timeout, session_id=None):
         # Spec: MUST NOT call session/options or send configOptions unless advertised.
@@ -1036,19 +1037,23 @@ class ACPClient:
         desired = {}
         if model:
             desired['model'] = model
-        thought = self._thought_option(self.pre_session_options)
+        thought_ids = set()
+        if self.thought_level:
+            self._reported_thought(dict(configOptions=self.pre_session_options), thought_ids)
         # If the model value is unlisted it goes through the model setter after
         # setup, and that setter may reset thought level. Defer thought
         # configuration until after the model setter in that case.
         model_opt = next((o for o in self.pre_session_options if o.get('id') == 'model'), None)
         model_via_setter = bool(model) and not (model_opt and model in self._option_values(model_opt))
-        if self.thought_level and thought and not model_via_setter:
-            desired[thought.get('id')] = self.thought_level
+        if len(thought_ids) == 1 and not model_via_setter:
+            desired[next(iter(thought_ids))] = self.thought_level
         entries = []
         for opt in self.pre_session_options:  # agent order: model before thought
             cid = opt.get('id')
             if cid in desired and desired[cid] in self._option_values(opt):
                 entries.append(dict(configId=cid, value=desired[cid]))
+                if cid in thought_ids:
+                    del desired[cid]  # identical duplicate reports need only one setting
         return entries
 
     @staticmethod
@@ -1103,20 +1108,30 @@ class ACPClient:
             raise ValueError('adapter reported contradictory effective models')
         return reports[0] if reports else None
 
-    def _reported_thought(self, response, option_id=None):
+    def _reported_thought(self, response, known_ids, *, require_complete=False):
         options = response.get('configOptions') or []
-        reports = [c.get('currentValue') for c in options
-                   if (option_id is not None and c.get('id') == option_id) or self._thought_option([c])]
-        explicit = next((c.get('currentValue') for c in options
-                         if option_id is not None and c.get('id') == option_id), None)
+        known_ids.update(discover_thought_ids(options))
+        reports, reported_ids = [], set()
+        for option in options:
+            option_id = option.get('id')
+            if is_thought_option(option) and not valid_thought_option_id(option_id):
+                raise ValueError('adapter reported an invalid thought option ID')
+            if isinstance(option_id, str) and option_id in known_ids:
+                # Check before flattening, including duplicate IDs and entries
+                # that omit the category of a previously identified alias.
+                reports.append(option.get('currentValue'))
+                reported_ids.add(option_id)
         if self.agent == 'pi':
             # Pi's legacy mode is its thinking level. It cannot substitute
-            # for the requested config ID, but must agree if reported.
+            # for config IDs, but must agree if reported.
             reports.extend(v for v in ((response.get('modes') or {}).get('currentModeId'),
                                        response.get('currentModeId')) if v is not None)
-        if any(not isinstance(v, str) or not v or v != reports[0] for v in reports):
+        thought = agreed_thought(reports)
+        if reports and thought is None:
             raise ValueError('adapter reported contradictory effective thought levels')
-        return explicit if option_id is not None else (reports[0] if reports else None)
+        if require_complete and (not reported_ids or reported_ids != known_ids):
+            return None
+        return thought
 
     def _apply_config_update_locked(self, update, audit):
         thought_id = audit.get('thought_option_id')
@@ -1124,32 +1139,29 @@ class ACPClient:
             if update['sessionUpdate'] == 'config_option_update':
                 # ACP config option updates are full snapshots, not patches.
                 options = update.get('configOptions') or []
-                model = self._reported_model(update)
-                self._reported_thought(update, thought_id)
-                self.live_config = {o['id']: o.get('currentValue') for o in options
-                                    if isinstance(o, dict) and isinstance(o.get('id'), str)}
-                other_thought_ids = {o.get('id') for o in options if isinstance(o, dict)
-                                     and isinstance(o.get('id'), str) and o.get('id') != thought_id
-                                     and self._thought_option([o])}
-                if thought_id and other_thought_ids and any(
-                        self.live_config.get(other_id) != self.live_config.get(thought_id)
-                        for other_id in other_thought_ids):
-                    self.live_config = {}
-                    return
-                self.live_config['model'] = model
+                known_ids = set(audit.get('thought_option_ids', []))
+                try:
+                    self._reported_thought(update, known_ids)
+                finally:
+                    # Remember aliases even when the snapshot is rejected.
+                    if known_ids:
+                        audit['thought_option_ids'] = sorted(known_ids)
+                config = {o['id']: o.get('currentValue') for o in options
+                          if isinstance(o, dict) and isinstance(o.get('id'), str)}
+                config['model'] = self._reported_model(update)
             else:
                 if self.agent != 'pi':
                     return  # ACP modes are not generally thinking levels
                 mode = update.get('currentModeId')
                 if not isinstance(mode, str) or not mode:
                     raise ValueError('invalid current mode')
-                if not thought_id or self.live_config is None or thought_id not in self.live_config:
+                if (not valid_thought_option_id(thought_id) or self.live_config is None
+                        or thought_id not in self.live_config):
                     self.live_config = {}
                     return
-                self.live_config[thought_id] = mode
-                aliases = [key for key in self.live_config if key in ('thought_level', 'effort', 'reasoning', 'reasoning_effort')]
-                if any(self.live_config[key] != mode for key in aliases):
-                    self.live_config = {}
+                config = dict(self.live_config)
+                config[thought_id] = mode  # legacy mode speaks only for the canonical ID
+            self.live_config = {} if thought_id is not None and config_thought(config, audit) is None else config
         except (ValueError, AttributeError, TypeError):
             self.live_config = {}  # contradictory or malformed: block dispatch
 
@@ -1165,8 +1177,13 @@ class ACPClient:
         sample = [o.get('value') for o in model_config.get('options', [])][:20]
         self._emit(event, dict(sessionId=self.session_id, configOptions=ids, modelOptions=sample, models=current))
         setup_model = self._reported_model(sess)
+        thought_ids = set()
+        pre_thought_ids = set()
         if self.thought_level:
-            self._reported_thought(sess)
+            self._reported_thought(dict(configOptions=self.pre_session_options), thought_ids)
+            pre_thought_ids = thought_ids.copy()
+            self._reported_thought(sess, thought_ids)
+        setup_thought_ids = thought_ids.copy()
         audit = dict(requested=model, effective=setup_model, model_verified=False, currentModelId=None,
                      initial_model_id=current or model_config.get('currentValue'), setter_reported_model_id=None,
                      verification_source='not_requested' if not model else 'pending', configOptions=ids,
@@ -1177,6 +1194,7 @@ class ACPClient:
         initial = {e.get('configId'): e.get('value') for e in (initial_entries or [])}
         latest_response = sess
         model_setter_used = False
+        thought_proof = None
         if model and 'model' in initial:
             if setup_model != model or model_config.get('currentValue') != model:
                 self._emit('model_set_failed', dict(model=model, error='setup response did not verify requested model'))
@@ -1209,14 +1227,8 @@ class ACPClient:
                 self._emit('model_set_failed', dict(model=model, error='adapter rejected model setup' if self.quiet else redact_diagnostic(str(e))[:300]))
                 raise
         if self.thought_level:
-            pre_thought = self._thought_option(getattr(self, 'pre_session_options', None) or [])
-            sent_thought_id = pre_thought.get('id') if pre_thought and pre_thought.get('id') in initial else None
-
-            def mark_verified(tid, source):
-                audit.update(thought_level_requested=self.thought_level, thought_level_effective=self.thought_level,
-                             thought_level_verified=True, thought_option_id=tid, thought_verification_source=source)
-                self._emit('thought_level_set', dict(thought_level=self.thought_level,
-                                                     thought_level_verified=True, source=source))
+            sent_thought_ids = pre_thought_ids & initial.keys()
+            sent_thought_id = next(iter(sent_thought_ids)) if len(sent_thought_ids) == 1 else None
 
             def set_thought_verified(tid):
                 # Explicit verified fallback: setter ack alone is not enough.
@@ -1228,7 +1240,7 @@ class ACPClient:
                     if not any(kind == 'setter' and payload is updated
                                for _, kind, payload in self._setup_evidence):
                         self._setup_evidence.append((self._reader_sequence + 1, 'setter', updated))
-                if self._reported_thought(updated, tid) != self.thought_level:
+                if self._reported_thought(updated, thought_ids, require_complete=True) != self.thought_level:
                     raise ValueError('adapter did not verify the requested thought level')
                 final_model = self._reported_model(updated)
                 if final_model is not None:
@@ -1242,35 +1254,29 @@ class ACPClient:
                         audit.update(effective=final_model, model_verified=True,
                                      currentModelId=final_model, setter_reported_model_id=final_model,
                                      verification_source='thought_setter_response')
-                mark_verified(tid, 'setter_response')
+                return updated
 
             try:
-                if sent_thought_id and not model_setter_used:
-                    # Verify against the exact ID we sent in configOptions.
-                    reported = self._reported_thought(sess, sent_thought_id)
-                    if sent_thought_id not in ids:
-                        # Setup response omits the sent thought ID: do not bypass
-                        # verification; fall back to a verified setter on that ID.
-                        set_thought_verified(sent_thought_id)
-                    else:
-                        if reported != self.thought_level:
-                            raise ValueError('session setup ignored thought configOption')
-                        mark_verified(sent_thought_id, 'session_options_setup')
+                latest_reported = self._reported_thought(latest_response, thought_ids, require_complete=True)
+                # Prefer the ID explicitly sent, or one already identified
+                # unambiguously before a setter introduced more aliases.
+                canonical = sent_thought_id
+                for candidates in (pre_thought_ids, setup_thought_ids, thought_ids):
+                    if canonical is None and len(candidates) == 1:
+                        canonical = next(iter(candidates))
+                if canonical is None:
+                    raise ValueError('adapter does not advertise an unambiguous thought_level config option')
+                if sent_thought_id and not model_setter_used and sent_thought_id in ids:
+                    if latest_reported != self.thought_level:
+                        raise ValueError('session setup did not verify all thought config options')
+                    thought_proof = (sess, sent_thought_id, 'session_options_setup')
+                elif (model_setter_used and latest_reported == self.thought_level
+                      and (self.agent != 'pi' or not model or audit['model_verified'])):
+                    thought_proof = (latest_response, canonical, 'model_setter_response')
                 else:
-                    # Thought was deferred (model setter may reset it) or never
-                    # sent initially: configure/verify only now, against the
-                    # latest config options, after any model setter.
-                    discovered = (self._thought_option(latest_response.get('configOptions') or [])
-                                  or self._thought_option(options) or pre_thought)
-                    thought_id = sent_thought_id or (discovered.get('id') if discovered else None)
-                    if not thought_id:
-                        raise ValueError('adapter does not advertise thought_level config option')
-                    latest_reported = self._reported_thought(latest_response, thought_id) if model_setter_used else None
-                    if (latest_reported == self.thought_level
-                            and (self.agent != 'pi' or not model or audit['model_verified'])):
-                        mark_verified(thought_id, 'model_setter_response')
-                    else:
-                        set_thought_verified(thought_id)
+                    # A verified setter can recover an omitted setup report,
+                    # but it must report the canonical ID and every known alias.
+                    thought_proof = (set_thought_verified(canonical), canonical, 'setter_response')
             except Exception as e:
                 self._emit('thought_level_set_failed', dict(thought_level=self.thought_level, error=redact_diagnostic(str(e))[:300]))
                 raise
@@ -1281,14 +1287,32 @@ class ACPClient:
             self._setup_pending = False
             if len(updates) > SETUP_MAX_CONFIG_UPDATES:
                 raise RuntimeError('too many configuration updates during session setup')
-            initial_thought = self._reported_thought(sess) if self.thought_level and updates else None
+            replay = sorted(evidence or [(index, 'update', update) for index, update in enumerate(updates)],
+                            key=lambda item: item[0])
+            initial_thought = None
+            if thought_proof is not None:
+                proof, canonical, source = thought_proof
+                if source != 'session_options_setup':
+                    # Check setter proof against IDs seen before its reply,
+                    # including in buffered updates the caller hasn't read.
+                    # New IDs after the proof are reconciled by live replay.
+                    for _, kind, payload in replay:
+                        if isinstance(payload, dict):
+                            thought_ids.update(discover_thought_ids(payload.get('configOptions') or []))
+                        if kind == 'setter' and payload is proof:
+                            break
+                self._reported_thought(dict(configOptions=self.pre_session_options), thought_ids)
+                initial_thought = self._reported_thought(sess, thought_ids)
+                if self._reported_thought(proof, thought_ids, require_complete=True) != self.thought_level:
+                    raise ValueError('adapter did not verify all discovered thought options')
+                audit.update(thought_level_requested=self.thought_level, thought_level_effective=self.thought_level,
+                             thought_level_verified=True, thought_option_id=canonical,
+                             thought_option_ids=sorted(thought_ids), thought_verification_source=source)
             # The setup response is the baseline when no full live snapshot has
             # arrived. An explicit contradictory update still invalidates it.
             if self.live_config is None:
-                self._apply_config_update_locked(
-                    dict(sess, sessionUpdate='config_option_update'), audit)
-            replay = evidence or [(index, 'update', update) for index, update in enumerate(updates)]
-            for sequence, evidence_kind, payload in sorted(replay, key=lambda item: item[0]):
+                self._apply_config_update_locked(dict(sess, sessionUpdate='config_option_update'), audit)
+            for sequence, evidence_kind, payload in replay:
                 update = payload
                 if evidence_kind == 'setter':
                     if not isinstance(payload, dict):
@@ -1302,13 +1326,16 @@ class ACPClient:
                     # These snapshots precede any explicit change by a setter;
                     # they are part of the setup response's evidence.
                     model_now = self._reported_model(update)
-                    thought_now = self._reported_thought(update) if self.thought_level else None
+                    thought_now = self._reported_thought(update, thought_ids) if self.thought_level else None
                     if setup_model is not None and model_now is not None and model_now != setup_model:
                         raise RuntimeError('setup response and snapshot reported contradictory models')
                     if initial_thought is not None and thought_now is not None and thought_now != initial_thought:
                         raise RuntimeError('setup response and snapshot reported contradictory thought levels')
                 self._apply_config_update_locked(update, audit)
             self.session_model = audit
+            if thought_proof is not None:
+                self._emit('thought_level_set', dict(thought_level=self.thought_level,
+                                                     thought_level_verified=True, source=source))
 
     def usage_snapshot(self):
         with self.lock:

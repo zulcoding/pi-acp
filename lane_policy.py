@@ -10,6 +10,46 @@ PI_ROLES = {
     for role, model in (('sol', 'gpt-6.2-sol'), ('astra', 'gpt-6.3-astra'))
 }
 
+THOUGHT_OPTION_ALIASES = frozenset(('thought_level', 'effort', 'reasoning', 'reasoning_effort'))
+
+
+def valid_thought_option_id(option_id):
+    return (isinstance(option_id, str) and bool(option_id) and option_id == option_id.strip()
+            and '\x00' not in option_id and option_id != 'model')
+
+
+def is_thought_option(option):
+    option_id = option.get('id')
+    return (option.get('category') == 'thought_level'
+            or (isinstance(option_id, str) and option_id in THOUGHT_OPTION_ALIASES))
+
+
+def discover_thought_ids(options):
+    # The ID of a category-tagged option remains a thought ID even when
+    # later reports omit its category.
+    return {o['id'] for o in options if isinstance(o, dict) and is_thought_option(o)
+            and valid_thought_option_id(o.get('id'))}
+
+
+def agreed_thought(values):
+    values = list(values)
+    if values and all(isinstance(v, str) and v and v == values[0] for v in values):
+        return values[0]
+    return None
+
+
+def config_thought(config, audit):
+    """Return a live thought value only for a proven ID and complete agreement."""
+    canonical = audit.get('thought_option_id')
+    known = audit.get('thought_option_ids')
+    if (not valid_thought_option_id(canonical) or not isinstance(known, list)
+            or not all(valid_thought_option_id(key) for key in known) or canonical not in known
+            or not isinstance(config, dict)):
+        return None
+    ids = set(known) | (THOUGHT_OPTION_ALIASES & config.keys())
+    return agreed_thought(config.get(key) for key in ids)
+
+
 CONTINUE_PROMPT = (
     "The previous turn stopped at the output limit. Continue the task from where it stopped. "
     "Do not repeat completed tool actions or side effects. Verify the current state before any "
