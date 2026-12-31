@@ -355,12 +355,23 @@ def session_events(name, tail=100, role=None):
             raise CallError("ACP events returned a malformed event row")
         events.append(redact_secrets(row))
     # Redaction can expand rows ([redacted] vs a short value), so enforce
-    # the same budget on the serialized events payload, newest kept.
+    # the same budget on the exact serialized response main() emits
+    # (ensure_ascii=False, envelope + schema fields included), newest kept.
+    def envelope(count, was_truncated):
+        return len(json.dumps(
+            {"ok": True, "name": name, "tail": tail, "count": count,
+             "truncated": was_truncated, "byte_budget": EVENTS_MAX_BYTES,
+             "events": [], "schema_version": SCHEMA_VERSION,
+             "error_class": "none"}, ensure_ascii=False).encode()) - 2
+
     sizes = [len(json.dumps(event, ensure_ascii=False).encode()) for event in events]
-    total = sum(sizes) + 2 * max(0, len(events) - 1) + 2
     drop = 0  # drop oldest first; a tail keeps the most recent rows
-    while drop < len(events) and total > EVENTS_MAX_BYTES:
-        total -= sizes[drop] + (2 if len(events) - drop > 1 else 0)
+    while drop < len(events):
+        kept = len(events) - drop
+        total = (envelope(kept, truncated or drop > 0) + sum(sizes[drop:])
+                 + 2 * max(0, kept - 1) + 2)
+        if total <= EVENTS_MAX_BYTES:
+            break
         drop += 1
         truncated = True
     events = events[drop:]

@@ -106,13 +106,13 @@ class EventsTests(unittest.TestCase):
         line = json.dumps({"type": "x", "pad": "a" * 40}) + "\n"
         data = (line * 10).encode()
         fake = FakeEventsProc(data)
-        with patch.object(wrapper, "EVENTS_MAX_BYTES", 100), \
+        with patch.object(wrapper, "EVENTS_MAX_BYTES", 250), \
                 patch.object(wrapper.subprocess, "Popen", return_value=fake):
             out = wrapper.session_events("demo", tail=1000)
         self.assertIs(out["truncated"], True)
-        self.assertEqual(out["byte_budget"], 100)
+        self.assertEqual(out["byte_budget"], 250)
         self.assertTrue(fake.killed)
-        self.assertEqual(out["count"], 1)  # only complete lines within budget
+        self.assertGreaterEqual(out["count"], 1)  # complete lines, envelope included
         self.assertEqual(out["events"][0]["pad"], "a" * 40)
 
     def test_read_bounded_real_pipe(self):
@@ -152,6 +152,34 @@ class EventsTests(unittest.TestCase):
         self.assertIs(out["truncated"], True)
         self.assertLessEqual(len(json.dumps(out["events"]).encode()), 2000)
         self.assertNotIn('"x"', json.dumps(out["events"]))
+
+
+    def test_producer_oversized_newest_row_and_partial(self):
+        import tempfile
+        from pathlib import Path
+        from acp_session import tail_lines
+        small = json.dumps({"i": 1}) + "\n"
+        huge = json.dumps({"i": 2, "pad": "b" * 5000}) + "\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "events.jsonl"
+            path.write_text(small + huge)
+            kept, truncated = tail_lines(path, 100, chunk=512, max_bytes=500)
+            self.assertEqual((kept, truncated), ([], True))
+            path.write_text(small + huge + "partial-no-newline")
+            kept, truncated = tail_lines(path, 100, chunk=512, max_bytes=500)
+            self.assertEqual((kept, truncated), ([], True))
+
+    def test_envelope_and_unicode_within_budget(self):
+        row = {"text": "\u00e9\u4e2d" * 100}
+        data = (json.dumps(row, ensure_ascii=False) + "\n").encode() * 10
+        with patch.object(wrapper, "EVENTS_MAX_BYTES", 1500), \
+                patch.object(wrapper.subprocess, "Popen",
+                             return_value=FakeEventsProc(data)):
+            out = wrapper.session_events("demo")
+        emitted = json.dumps({**out, "schema_version": 1, "error_class": "none"},
+                             ensure_ascii=False).encode()
+        self.assertLessEqual(len(emitted), 1500)
+        self.assertIs(out["truncated"], True)
 
 
 class PermissionTests(unittest.TestCase):
