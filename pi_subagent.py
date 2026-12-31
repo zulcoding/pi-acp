@@ -246,6 +246,84 @@ def list_sessions(role=None):
     return {"ok": True, "count": len(sessions), "sessions": sessions}
 
 
+def require_reported_role(name, role):
+    """Optional guard against acting on the wrong session name.
+
+    Reported role only (like `list`): this is not lane verification and
+    does not prove model/thought; `send` still re-verifies fail-closed.
+    """
+    if role is None:
+        return
+    if role not in ROLES:
+        raise CallError(f"unknown role {role!r}", error_class="lane_blocked")
+    if call("status", name).get("role") != role:
+        raise CallError(f"session {name} does not report role {role}",
+                        error_class="lane_blocked")
+
+
+def session_events(name, tail=100, role=None):
+    """Bounded, redacted event tail without sending a prompt.
+
+    Raw `acp_session.py events` dumps the whole log by default; the
+    wrapper defaults to the last 100 events so a monitor/debug read
+    cannot flood its caller, and re-redacts each row even though the
+    daemon already redacts at write time. Malformed rows fail closed
+    without echoing their contents.
+    """
+    if isinstance(tail, bool) or not isinstance(tail, int) or tail < 1:
+        raise CallError("events --tail must be a positive integer")
+    require_reported_role(name, role)
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(ACP), "events", name, "--tail", str(tail)],
+            capture_output=True, text=True, timeout=120,
+        )
+    except subprocess.TimeoutExpired:
+        raise CallError("ACP events subprocess timed out after 120s",
+                        status="subprocess_timeout", error_class="timeout") from None
+    except OSError as exc:
+        raise CallError(f"could not run ACP events: {exc}") from None
+    if proc.returncode:
+        reported = last_json(proc.stderr)
+        details = reported if isinstance(reported, dict) and reported.get("error") else {}
+        raise CallError(details.get("error") or f"ACP events exited {proc.returncode}",
+                        error_class=details.get("error_class") or "adapter_error")
+    events = []
+    for line in proc.stdout.splitlines():
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            raise CallError("ACP events returned a malformed event row") from None
+        if not isinstance(row, dict):
+            raise CallError("ACP events returned a malformed event row")
+        events.append(redact_secrets(row))
+    return {"ok": True, "name": name, "tail": tail,
+            "count": len(events), "events": events}
+
+
+def decide_permission(name, request_id, token, decision, actor="local-cli", role=None):
+    """Answer one pending `ask` permission request via the wrapper.
+
+    The single-use token still binds the decision to that exact request
+    in the daemon; the wrapper adds the optional reported-role guard and
+    the equals form so a token starting with `-` parses as a value.
+    Approving can authorize writes -- it is a monitor decision, never
+    automatic, and the review lane's spawn-time blocks are unchanged.
+    """
+    if decision not in ("approve", "deny"):
+        raise CallError("decision must be approve or deny")
+    for label, value in (("request-id", request_id), ("token", token), ("actor", actor)):
+        if not isinstance(value, str) or not value:
+            raise CallError(f"permission --{label} must be a non-empty string")
+    require_reported_role(name, role)
+    result = call("permission", name, "--request-id", request_id,
+                  f"--token={token}", "--decision", decision, "--actor", actor)
+    result = redact_secrets({k: v for k, v in result.items() if k != "token"})
+    return {"ok": True, "name": name, "decision": decision, **result}
+
+
 def verify_lane(state, role=None, instance=None):
     info = compact(state)
     role = role if role is not None else info["role"]
@@ -1071,6 +1149,20 @@ def main():
                         "kept history is model-readable in an active session")
     p.add_argument("--timeout", type=positive, default=DEFAULT_WAIT)
 
+    p = sub.add_parser("events", help="read a bounded, redacted event tail without sending a prompt")
+    p.add_argument("name")
+    p.add_argument("--tail", type=positive, default=100,
+                   help="events to return (default 100; raw acp_session.py events is unbounded)")
+    p.add_argument("--role", choices=ROLES, help="require the session to report this role")
+
+    p = sub.add_parser("permission", help="approve/deny one pending ask permission request (single-use token)")
+    p.add_argument("name")
+    p.add_argument("--request-id", required=True)
+    p.add_argument("--token", required=True, help="single-use token from status pending_permissions; equals form keeps a leading dash in the value")
+    p.add_argument("--decision", choices=("approve", "deny"), required=True)
+    p.add_argument("--actor", default="local-cli")
+    p.add_argument("--role", choices=ROLES, help="require the session to report this role")
+
     for cmd in ("status", "close", "cancel"):
         p = sub.add_parser(cmd)
         p.add_argument("name")
@@ -1102,6 +1194,10 @@ def main():
         out = run(a.role, a.name, a.cwd, a.permission, a.prompt, a.file, a.timeout, a.close, a.max_resumes or 0, a.permission_scope)
     elif a.cmd == "undo":
         out = undo(a.name, a.to, a.turns, a.timeout, a.allow_active_reseed)
+    elif a.cmd == "events":
+        out = session_events(a.name, a.tail, a.role)
+    elif a.cmd == "permission":
+        out = decide_permission(a.name, a.request_id, a.token, a.decision, a.actor, a.role)
     elif a.cmd == "list":
         out = list_sessions(a.role)
     elif a.cmd == "resume":

@@ -42,6 +42,20 @@ python3 $S resume <name>                 # lane-verified resume of a closed sess
 
 Rules:
 
+- `events <name> [--tail N] [--role sol|astra]` is a bounded (default
+  100), re-redacted event-log tail; it sends nothing. Prefer it over raw
+  `acp_session.py events`, which dumps the whole log by default.
+- `permission <name> --request-id ID --token=TOKEN
+  --decision approve|deny [--role sol|astra]` answers one pending `ask`
+  request with its single-use token from `status` `pending_permissions`.
+  Approving can authorize writes: monitor decision only, never automatic.
+  `--role` on `events`/`permission` checks the reported role only (wrong-
+  name guard), not lane verification.
+- `undo <name> --to <new-name> [--turns N]` forks a lane-verified session
+  seeded with the kept transcript minus the last completed turn(s); the
+  fork is permission-`deny` by default (`--allow-active-reseed` opts into
+  inheriting the source permission). Source is untouched; kept history is
+  rebilled and could influence later turns, so only undo trusted history.
 - `list` is read-only discovery: it sends nothing and returns compact status
   rows. `lane_verified` is reported state, not a new check; `send` still re-verifies.
 - `resume <name> [--role sol|astra]` resumes a closed lane session with lane

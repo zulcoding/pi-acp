@@ -15,7 +15,7 @@ follow-ups send only the delta instead of replaying full context.
 
 | File | What it is |
 |---|---|
-| `pi_subagent.py` | Setup check (`doctor`) and lane wrapper (`run`, `spawn`, `send`, `wait`, `list`, `status`, `close`, `cancel`) for the pinned `sol` and `astra` lanes. JSON output. |
+| `pi_subagent.py` | Setup check (`doctor`) and lane wrapper (`run`, `spawn`, `send`, `wait`, `list`, `status`, `events`, `permission`, `undo`, `close`, `cancel`) for the pinned `sol` and `astra` lanes. JSON output. |
 | `acp_session.py` | Persistent session daemon + CLI (`start`, `send`/`steer`, `status`, `events`, `cancel`/`interrupt`, `close`, `resume`, `wait`, `permission`, `list`). Unix only. |
 | `acp.py` | One-turn ACP client over NDJSON; also the shared protocol/redaction layer. |
 | `agents.json` | Adapter registry (command + env per agent). Override with `ACP_AGENTS_JSON`. |
@@ -111,6 +111,22 @@ python3 pi_subagent.py status myproj-sol-1   # model/thought verified, context u
 python3 pi_subagent.py close myproj-sol-1
 python3 pi_subagent.py resume myproj-sol-1   # lane-verified resume of the closed session
 ```
+
+```bash
+python3 pi_subagent.py events myproj-sol-1 --tail 50   # default --tail 100
+python3 pi_subagent.py status myproj-sol-1             # pending_permissions carry request_id + token
+python3 pi_subagent.py permission myproj-sol-1 --request-id ID --token=TOKEN --decision approve
+```
+
+`events` reads a bounded, re-redacted tail of the session event log
+without sending a prompt (raw `acp_session.py events` dumps the whole
+log by default); malformed rows fail closed without echoing contents.
+`permission` answers one pending `ask` request: the single-use token
+from `status` binds the decision to that exact request, and approving
+can authorize writes, so it is a monitor decision, never automatic.
+Both accept `--role sol|astra` as a guard against the wrong session
+name; that checks the reported role only, not lane verification —
+`send` still re-verifies fail-closed.
 
 `list` returns a count and compact status rows without pending permissions.
 It sends no prompts and does not verify lanes: `lane_verified` is reported
