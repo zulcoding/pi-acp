@@ -135,7 +135,9 @@ visible to other users via `ps`/`/proc/*/cmdline` on a shared host and
 kept in shell history. The wrapper always forwards the token to the raw
 CLI on stdin, never in the child's argv; `--token` remains for
 compatibility. Empty, multi-line, whitespace-bearing, or oversized
-stdin tokens fail closed without echoing the input.
+stdin tokens fail closed without echoing the input. The producer must
+close stdin after the one line: the read waits for EOF (bounded), so a
+pipe held open blocks the decision.
 Both accept `--role sol|astra` as a guard against the wrong session
 name; that checks the reported role only, not lane verification —
 `send` still re-verifies fail-closed.

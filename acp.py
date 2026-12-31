@@ -163,9 +163,47 @@ def _redact_scalar(match):
     return f'{label}{quote}{_REDACTED}{quote}'
 
 
+# Unlabeled credential shapes that appear verbatim in adapter errors
+# (connection failures echo DSNs; auth failures echo JWTs / key material).
+# Labeled scrubbing above cannot see these, so match the shape itself.
+_PEM_BEGIN = re.compile(r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----')
+_PEM_END = re.compile(r'-----END [A-Z0-9 ]*PRIVATE KEY-----')
+_PEM_PRIVATE_KEY = re.compile(
+    r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)', re.S)
+# Orphan END (key material whose BEGIN fell in an earlier frame/chunk):
+# everything up to the END marker is presumed key material.
+_PEM_ORPHAN_END = re.compile(r'.*-----END [A-Z0-9 ]*PRIVATE KEY-----', re.S)
+# Authority only: stop at ?/# so a port+query is never eaten as a password.
+# Empty user is valid (redis password-only DSN); apostrophes occur in
+# usernames and passwords.
+_URL_USERINFO = re.compile(r'(://[^/:@\s"?#]*):[^/@\s"?#]+(@)')
+_PEM_COMPLETE = re.compile(
+    r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----', re.S)
+# A delta can end mid-delimiter; hold that bounded suffix for the next delta.
+_PEM_PARTIAL_BEGIN = re.compile(
+    r'(?<!-)(?:-{1,5}|-----B(?:E(?:G(?:I(?:N(?: [A-Z0-9 ]{0,24})?)?)?)?)?'
+    r'|-----BEGIN [A-Z0-9 ]{0,24}PRIVATE KEY-{0,4})\Z')
+_PEM_PARTIAL_END = re.compile(
+    r'(?<!-)(?:-{1,5}|-----E(?:N(?:D(?: [A-Z0-9 ]{0,24})?)?)?'
+    r'|-----END [A-Z0-9 ]{0,24}PRIVATE KEY-{0,4})\Z')
+# Over-limit label still streaming in: too long to hold as carry, so
+# suppress conservatively instead of retaining or emitting uncertain text.
+_PEM_OVERLIMIT_BEGIN = re.compile(r'-----BEGIN [A-Z0-9 ]{25,}\Z')
+_PEM_OVERLIMIT_END = re.compile(r'-----END [A-Z0-9 ]{25,}\Z')
+# Segment floors stay low: valid signed JWTs can carry tiny claim sets
+# (payload "{}" is "e30"), so only exclude dotted noise like "eyJ1.2.3".
+# Header prefixes cover '{"', '{ "' and '{\n"' JSON spellings.
+_JWT = re.compile(r'\b(?:eyJ|eyAi|ewoi|ewog)[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{2,}(?![A-Za-z0-9_-])')
+
+
 def redact_diagnostic(text):
     """Scrub labeled credentials in untrusted errors before storing, printing or truncating."""
-    return _SECRET_VALUE.sub(_redact_scalar, _redact_headers(text))
+    text = _PEM_PRIVATE_KEY.sub(_REDACTED, text)
+    if _PEM_END.search(text):
+        text = _PEM_ORPHAN_END.sub(_REDACTED, text)
+    text = _SECRET_VALUE.sub(_redact_scalar, _redact_headers(text))
+    text = _URL_USERINFO.sub(rf'\1:{_REDACTED}\2', text)
+    return _JWT.sub(_REDACTED, text)
 
 
 def redact_secrets(obj):
@@ -544,9 +582,91 @@ class ACPClient:
             self._coalesce = None
             self._emit_locked(kind, data)
 
+    def _release_pem_tails_locked(self, except_kind=None):
+        # Emit held fragments before an intervening event so global event
+        # order is preserved. The fragment stays in state (emitted prefix
+        # length tracked) so a delimiter split across that event is still
+        # recognized; the next delta strips the emitted prefix.
+        for kind, state in getattr(self, '_pem_state', {}).items():
+            if kind == except_kind or state['open']:
+                continue
+            pending = state['tail'][state.get('emitted_len', 0):]
+            if pending:
+                update = 'agent_message_chunk' if kind == 'message' else 'agent_thought_chunk'
+                self._emit_locked(kind, {'sessionUpdate': update,
+                                         'content': {'type': 'text', 'text': pending}})
+                state['emitted_len'] = len(state['tail'])
+
     def flush_events(self):
         with self.event_lock:
             self._flush_coalesce_locked()
+            # Turn boundary: release held delimiter fragments (per stream
+            # kind, bounded tail only) and reset PEM state, so a truncated
+            # or split block cannot suppress the next turn's diagnostics.
+            self._release_pem_tails_locked()
+            self._pem_state = {}
+
+    def _scrub_pem_stream(self, text, kind):
+        state = self.__dict__.setdefault('_pem_state', {}).setdefault(
+            kind, {'open': False, 'tail': '', 'emitted_len': 0})
+        emitted = state['tail'][:state.get('emitted_len', 0)]
+        result = self._scrub_pem_stream_inner(text, kind, state)
+        # Preserve the emitted prefix only while the same fragment is
+        # still pending (nothing else was produced). Once it is consumed
+        # into output, a later identical suffix is distinct text.
+        pending_same = bool(state['tail']) and result == ''
+        if emitted and result.startswith(emitted):
+            result = result[len(emitted):]
+        state['emitted_len'] = len(emitted) if pending_same else 0
+        return result
+
+    def _scrub_pem_stream_inner(self, text, kind, state):
+        """Track PEM private-key blocks across message/thought deltas.
+
+        Frames are split/coalesced at 8 KiB before per-frame redaction, so
+        a key block can span frames: pure key-material continuation frames
+        carry no marker. Redact complete blocks before splitting, drop
+        continuation while a block is open, and hold a bounded suffix that
+        may be a delimiter split across deltas. State is per stream kind:
+        interleaved thought updates must not consume a message delimiter.
+        Only the bounded tail string is retained, never the source payload.
+        """
+        text = state['tail'] + text
+        state['tail'] = ''
+        if state['open']:
+            end = _PEM_END.search(text)
+            if end is None:
+                if _PEM_OVERLIMIT_END.search(text):
+                    state['tail'] = '-----END '  # bounded synthetic carry
+                else:
+                    partial = _PEM_PARTIAL_END.search(text)
+                    if partial:
+                        state['tail'] = partial[0]
+                return ''  # BEGIN delta already emitted the [redacted] marker
+            state['open'] = False
+            text = _REDACTED + text[end.end():]
+        # Complete blocks first: a block inside one oversize delta must not
+        # reach frame splitting, where its middle frame has no delimiter.
+        text = _PEM_COMPLETE.sub(_REDACTED, text)
+        if _PEM_END.search(text):  # orphan END in this delta
+            text = _PEM_ORPHAN_END.sub(_REDACTED, text)
+        begin = _PEM_BEGIN.search(text)
+        if begin is not None:
+            state['open'] = True
+            # The same delta may already end mid-END-delimiter.
+            partial = _PEM_PARTIAL_END.search(text, begin.end())
+            if partial:
+                state['tail'] = partial[0]
+            return text[:begin.start()] + _REDACTED
+        overlimit = _PEM_OVERLIMIT_BEGIN.search(text)
+        if overlimit is not None:
+            state['open'] = True
+            return text[:overlimit.start()] + _REDACTED
+        partial = _PEM_PARTIAL_BEGIN.search(text)
+        if partial:
+            state['tail'] = partial[0]
+            text = text[:partial.start()]
+        return text
 
     def _emit(self, kind, data):
         # Coalesce contiguous message/thought text deltas (bounded) so a
@@ -560,8 +680,16 @@ class ACPClient:
                     text = content['text']
             if text is None:
                 self._flush_coalesce_locked()
+                self._release_pem_tails_locked()
                 self._emit_locked(kind, data)
                 return
+            # Switching text streams: flush the other kind's buffer and
+            # release its held fragment first, preserving global order.
+            buf = getattr(self, '_coalesce', None)
+            if buf is not None and buf[0] != kind:
+                self._flush_coalesce_locked()
+            self._release_pem_tails_locked(except_kind=kind)
+            text = self._scrub_pem_stream(text, kind)
             # Split oversize deltas at codepoint boundaries so no buffered
             # frame ever exceeds the byte bound; order/reassembly preserved.
             pieces = []
