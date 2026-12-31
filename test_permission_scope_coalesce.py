@@ -100,6 +100,29 @@ class Coalesce(unittest.TestCase):
                     self.assertNotIn('fixture-token', out.getvalue())
                     self.assertIn('[redacted]', out.getvalue())
 
+    def test_per_delta_credentials_are_redacted_before_frames_coalesce(self):
+        for kind in ('user_message', 'message', 'thought'):
+            with self.subTest(kind=kind):
+                c, out = client()
+                c._emit(kind, dict(content=dict(type='text', text='report')))
+                c._emit(kind, dict(content=dict(type='text', text='Authorization: Basic fixture-token')))
+                c.flush_events()
+                self.assertNotIn('fixture-token', out.getvalue())
+                self.assertIn('[redacted]', out.getvalue())
+
+    def test_credential_value_across_intervening_events_is_redacted(self):
+        for kind in ('message', 'thought', 'user_message'):
+            with self.subTest(kind=kind):
+                c, out = client()
+                c._emit(kind, dict(content=dict(type='text', text='Authorization: Bearer ')))
+                c._emit('usage', dict(used=1))
+                c._emit('plan', dict(entries=[]))
+                c._emit(kind, dict(content=dict(type='text', text='fixture-token')))
+                c.flush_events()
+                self.assertNotIn('fixture-token', out.getvalue())
+                rows = [json.loads(line)['type'] for line in out.getvalue().splitlines()]
+                self.assertEqual(rows[:3], [kind, 'usage', 'plan'])
+
     def test_over_budget_contiguous_run_is_omitted_not_partially_logged(self):
         c, out = client()
         for _ in range(REDACTION_MAX_FRAMES + 1):

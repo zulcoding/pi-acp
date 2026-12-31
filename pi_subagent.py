@@ -18,6 +18,7 @@ import tempfile
 import time
 import subprocess
 import sys
+import signal
 from pathlib import Path
 
 ACP = Path(__file__).resolve().parent / "acp_session.py"
@@ -901,10 +902,17 @@ def undo(name, new_name, drop=1, timeout=DEFAULT_WAIT, allow_active_reseed=False
                             error_class="lane_blocked", spawned=spawned)
         # Owner-only, removed on success, failure or interruption. The
         # subprocess receives the path, not potentially MiB of history in argv.
-        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', prefix='pi-acp-seed-') as seed:
-            seed.write(undo_seed_prompt(kept, dropped))
-            seed.flush()
-            out = send(new_name, None, seed.name, True, timeout, info['role'], spawned['lane_instance'])
+        previous_term = signal.getsignal(signal.SIGTERM)
+        def interrupted_by_term(_signum, _frame):
+            raise SystemExit(143)
+        signal.signal(signal.SIGTERM, interrupted_by_term)
+        try:
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', prefix='pi-acp-seed-') as seed:
+                seed.write(undo_seed_prompt(kept, dropped))
+                seed.flush()
+                out = send(new_name, None, seed.name, True, timeout, info['role'], spawned['lane_instance'])
+        finally:
+            signal.signal(signal.SIGTERM, previous_term)
         result = out.get('result') or {}
         if (out.get('completed_successfully') is not True or result.get('stopReason') != 'end_turn'
                 or not isinstance(result.get('text'), str) or result['text'].strip() != 'UNDO-SEED-ACK'):

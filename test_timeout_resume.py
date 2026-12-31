@@ -27,6 +27,13 @@ class Classify(unittest.TestCase):
     def test_timeout(self):
         self.assertEqual(acp_session.classify_error(TimeoutError('x')), 'timeout')
 
+    def test_structured_rate_and_upstream_errors_beat_socket_phrases(self):
+        for code, message, expected in ((429, 'Too many requests; other side closed', 'rate_limit_429'),
+                                        (503, 'Service unavailable; socket hang up', 'upstream_503')):
+            with self.subTest(code=code):
+                error = acp.AdapterRPCError('session/prompt', {'code': code, 'message': message})
+                self.assertEqual(acp_session.classify_error(error), expected)
+
 
 class CanResume(unittest.TestCase):
     def test_timeout_socket_requires_prompt_proof(self):

@@ -238,10 +238,19 @@ def classify_error(error=None, stop=None):
         return error.error_class
     if isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
         return 'timeout'
-    if isinstance(error, AdapterRPCError) and error.structured and re.search(
-            r'(?<![\w./\\-])(?:und_err_socket|other side closed|econnreset|socket hang up|connection reset)(?![\w/\\-])',
-            error.adapter_message, re.I):
-        return 'socket_error'  # structured RPC error only, not path fragments
+    if isinstance(error, AdapterRPCError) and error.structured:
+        code = error.code
+        if str(code) == '429':
+            return 'rate_limit_429'
+        if str(code) == '503':
+            return 'upstream_503'
+        # Provider RPC failures are authoritative; incidental socket wording
+        # must not turn a rejected request into a resumable transport failure.
+        if code is not None and (not isinstance(code, int) or code >= 0):
+            return 'adapter_error'
+        if re.search(r'(?<![\w./\\-])(?:und_err_socket|other side closed|econnreset|socket hang up|connection reset)(?![\w/\\-])',
+                     error.adapter_message, re.I):
+            return 'socket_error'
     # Local exceptions can contain arbitrary paths or user arguments, not provider status.
     if isinstance(error, (OSError, ValueError, TypeError)):
         return 'adapter_error'

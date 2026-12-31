@@ -115,6 +115,8 @@ for line in sys.stdin:
                 update('config_option_update', configOptions=config(thought='low'))
             if prompt == 'conflicting-config':
                 update('config_option_update', configOptions=config(), currentModelId='different-model')
+            if prompt == 'mode-drift':
+                update('current_mode_update', currentModeId='low')
             if prompt.endswith('Then wait for the next instruction.'):
                 if os.environ.get('TEST_HOLD_SEED'):
                     (Path(os.environ['TEST_CWD']) / 'seed-running').touch()
@@ -477,6 +479,24 @@ class SessionTests(unittest.TestCase):
         self.assertEqual((out['session']['model'], out['session']['thought_level']), ('test/custom-sol', 'max'))
         self.assertEqual(out['result']['text'], '1:override')
 
+    def test_undo_sigterm_cleans_seed_and_fork(self):
+        self.start_sol()
+        self.send('keep', True)
+        self.send('drop', True)
+        self.env['TEST_HOLD_SEED'] = '1'
+        self.env['TMPDIR'] = str(self.root)
+        self.addCleanup(self.call, 'close', 'fork', check=False)
+        with subprocess.Popen([sys.executable, pi_subagent.__file__, 'undo', 'task', '--to', 'fork'],
+                              env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+            self.until(lambda: (self.root / 'seed-running').exists())
+            proc.send_signal(signal.SIGTERM)
+            out, err = proc.communicate(timeout=15)
+        self.assertEqual(proc.returncode, 143, err)
+        self.assertEqual((out, err), ('', ''))
+        self.assertEqual(self.call('status', 'fork')['status'], 'closed')
+        self.assertFalse(list(self.root.glob('pi-acp-seed-*')))
+        self.assertEqual(self.call('status', 'task')['status'], 'idle')
+
     def test_cancel_intent_capability_is_live_only_across_resume(self):
         capability = {'cancel_intent_tracking_runtime': True, 'linked_continuations': True}
         running = self.start_sol()
@@ -605,6 +625,15 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(json.loads(blocked.stdout)['stopReason'], 'lane_blocked')
         self.assertIs(self.call('status', 'task')['lane']['verified'], False)
         self.assertIn('lane verification failed', self.call('send', 'task', '--prompt', 'x', check=False).stderr)
+        self.assertEqual((self.root / 'count').read_text(), '1')
+
+    def test_live_mode_conflict_blocks_next_prompt(self):
+        self.start_sol()
+        self.send('mode-drift', True)
+        self.assertIs(self.call('status', 'task')['lane']['verified'], False)
+        blocked = self.wrapper('send', 'task', '--prompt', 'not sent')
+        self.assertEqual(blocked.returncode, 1)
+        self.assertEqual(json.loads(blocked.stderr)['error_class'], 'lane_blocked')
         self.assertEqual((self.root / 'count').read_text(), '1')
 
     def test_live_model_conflict_blocks_next_prompt(self):

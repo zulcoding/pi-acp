@@ -321,6 +321,9 @@ class ACPClient:
         self._coalesce = None  # [data, chunks, bytes] contiguous delta buffer
         self._text_frames = []
         self._text_run_kind = self._text_overflow = None
+        self._text_deltas = []
+        self._text_streams = {}
+        self._credential_pending = False
         self.env, self.deadline, self.quiet = env or {}, deadline, quiet
         self.capabilities, self.agent_info, self.session_model = {}, None, {}
         self.session_options_supported = False
@@ -345,6 +348,8 @@ class ACPClient:
         self.permission_changed = threading.Condition(self.lock)
         self.permission_worker = None
         self.live_config = None
+        self._setup_pending = False
+        self._setup_updates = []
         self.steering_supported = False
 
     def remaining(self, cap):
@@ -424,7 +429,7 @@ class ACPClient:
                 self.terminal_proof = 'uncertain'
                 raise RuntimeError('adapter unavailable for prompt: prior termination unconfirmed')
             rid, self.next_id = self.next_id, self.next_id + 1
-            slot = [threading.Event(), None, None, None]  # event, result, error, prompt proof
+            slot = [threading.Event(), None, None, None, method]  # event, result, error, proof, method
             self.pending[rid] = slot
         try:
             message = dict(jsonrpc='2.0', id=rid, method=method, params=params)
@@ -546,6 +551,11 @@ class ACPClient:
                         slot = self.pending.pop(msg['id'], None)
                         if slot:
                             slot[1:3] = msg.get('result'), msg.get('error')
+                            if slot[4] in ('session/new', 'session/load') and msg.get('error') is None:
+                                result = msg.get('result')
+                                if isinstance(result, dict) and isinstance(result.get('sessionId'), str):
+                                    self.session_id = result['sessionId']
+                                    self._setup_pending = True
                             if slot is self.prompt_slot:
                                 result, error = slot[1:3]
                                 stop = result.get('stopReason') if isinstance(result, dict) else None
@@ -610,13 +620,15 @@ class ACPClient:
         frames, overflow = self._text_frames, self._text_overflow
         self._text_run_kind = self._text_overflow = None
         self._text_frames = []
+        deltas, self._text_deltas = self._text_deltas, []
+        self._text_streams.pop(kind, None)
         if overflow:
             self._emit_locked(kind, dict(content=dict(type='text', text=_REDACTED)))
         elif frames:
-            texts = [frame['content']['text'] for frame in frames]
-            # Redact with the full contiguous run in view. If it disagrees
-            # with per-frame redaction, the frame boundaries are not safe.
-            if redact_diagnostic(''.join(texts)) != ''.join(map(redact_diagnostic, texts)):
+            joined = ''.join(frame['content']['text'] for frame in frames)
+            safe = all(redact_diagnostic(delta) == delta for delta in deltas)
+            safe = safe and redact_diagnostic(joined) == joined
+            if not safe:
                 for frame in frames:
                     frame['content']['text'] = _REDACTED
             for frame in frames:
@@ -698,11 +710,17 @@ class ACPClient:
             self.__dict__.setdefault('_text_run_kind', None)
             self.__dict__.setdefault('_text_overflow', None)
             self.__dict__.setdefault('_coalesce', None)
+            self.__dict__.setdefault('_text_deltas', [])
+            self.__dict__.setdefault('_text_streams', {})
+            self.__dict__.setdefault('_credential_pending', False)
             content = data.get('content') if isinstance(data, dict) else None
             text = (content.get('text') if kind in ('message', 'thought', 'user_message')
                     and isinstance(content, dict) and content.get('type') == 'text' else None)
             previous_kind = self._text_run_kind
-            if not isinstance(text, str) or kind != previous_kind:
+            if not isinstance(text, str):
+                self._flush_text_run_locked()
+                self._release_pem_tails_locked()
+            elif kind != previous_kind:
                 self._flush_text_run_locked()
                 if previous_kind in ('message', 'thought'):
                     self._release_pem_tails_locked(except_kind=kind if kind in ('message', 'thought') else None)
@@ -712,9 +730,18 @@ class ACPClient:
                 return
             if kind in ('message', 'thought'):
                 text = self._scrub_pem_stream(text, kind)
+            prior_pending = self._credential_pending
+            if prior_pending:
+                self._credential_pending = False
+                if text:
+                    text = re.sub(r'^\s*[^\s,;&]+', _REDACTED, text, count=1)
+            raw = content.get('text', '')
+            if re.search(r'(?:authorization|proxy-authorization|api[-_ ]?key|token|password|secret)\s*[:=]?\s*(?:bearer|basic)?\s*$', raw, re.I):
+                self._credential_pending = True
             self._text_run_kind = kind
             if self._text_overflow:
                 return
+            self._text_deltas.append(text)
             encoded = text.encode()
             if len(encoded) > REDACTION_MAX_FRAMES * COALESCE_MAX_BYTES:
                 self._coalesce = None
@@ -755,7 +782,22 @@ class ACPClient:
                     if not isinstance(text, str):
                         raise ValueError('invalid text chunk')
                     self.text_parts.append(text)
-                if kind == 'config_option_update':
+                if self._setup_pending and kind in ('config_option_update', 'current_mode_update'):
+                    self._setup_updates.append(update)
+                if kind == 'current_mode_update':
+                    try:
+                        mode = update.get('currentModeId')
+                        if not isinstance(mode, str) or not mode:
+                            raise ValueError('invalid current mode')
+                        self.live_config = dict(self.live_config or {})
+                        thought = self._thought_option(self.pre_session_options or [])
+                        if thought:
+                            self.live_config[thought['id']] = mode
+                        elif self.agent == 'pi':
+                            self.live_config['thought_level'] = mode
+                    except (ValueError, AttributeError, TypeError):
+                        self.live_config = {}
+                elif kind == 'config_option_update':
                     # Config option updates are full snapshots (ACP replaces the list).
                     # Ignore pre-session announcements; setup response verifies the config.
                     if self.session_id is not None:
@@ -1018,6 +1060,8 @@ class ACPClient:
         with self.lock:
             self.session_id = session_id
             self.session_model = {}  # never expose a previous setup as evidence for this one
+            pending_updates, self._setup_updates = self._setup_updates, []
+            self._setup_pending = False
         options = sess.get('configOptions') or []
         ids = [c.get('id') for c in options]
         models = sess.get('models') or {}
@@ -1128,6 +1172,24 @@ class ACPClient:
                 self._emit('thought_level_set_failed', dict(thought_level=self.thought_level, error=redact_diagnostic(str(e))[:300]))
                 raise
         with self.lock:
+            for update in pending_updates:
+                try:
+                    if update.get('sessionUpdate') == 'config_option_update':
+                        model_now = self._reported_model(update)
+                        self._reported_thought(update)
+                        config_now = {o['id']: o.get('currentValue') for o in update.get('configOptions') or []
+                                      if isinstance(o, dict) and isinstance(o.get('id'), str)}
+                        config_now['model'] = model_now
+                        self.live_config = config_now
+                    elif update.get('sessionUpdate') == 'current_mode_update':
+                        mode = update.get('currentModeId')
+                        if not isinstance(mode, str) or not mode:
+                            raise ValueError('invalid current mode')
+                        thought = self._thought_option(self.pre_session_options or [])
+                        self.live_config = dict(self.live_config or {})
+                        self.live_config[thought['id'] if thought else 'thought_level'] = mode
+                except (ValueError, AttributeError, TypeError):
+                    self.live_config = {}
             self.session_model = audit
 
     def usage_snapshot(self):
