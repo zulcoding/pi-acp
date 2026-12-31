@@ -36,7 +36,10 @@ class TestRedact(unittest.TestCase):
         # Password-only DSN (empty user) and apostrophe-bearing password.
         self.assertEqual(redact_diagnostic('redis://:MARKERPASS@cache:6379/0'),
                          'redis://:[redacted]@cache:6379/0')
-        self.assertNotIn('MARKERPASS', redact_diagnostic("redis://:MARKER'PASS@cache:6379/0"))
+        self.assertEqual(redact_diagnostic("redis://:MARKER'PASS@cache:6379/0"),
+                         'redis://:[redacted]@cache:6379/0')
+        self.assertEqual(redact_diagnostic("postgres://o'brien:MARKERPASS@db:5432/app"),
+                         "postgres://o'brien:[redacted]@db:5432/app")
         # Authority boundary: port + query email is not a password.
         self.assertEqual(redact_diagnostic('https://host.example:8443?to=dev@example.org'),
                          'https://host.example:8443?to=dev@example.org')
@@ -53,6 +56,10 @@ class TestRedact(unittest.TestCase):
         # Whitespace-formatted JSON header ('{ "alg"...') starts eyAi.
         spaced = 'eyAiYWxnIjoiSFMyNTYifQ.e30.MARKERsignaturepart'
         self.assertEqual(redact_diagnostic(f'auth failed for {spaced} retry'),
+                         'auth failed for [redacted] retry')
+        # Indented JSON header (json.dumps(indent=2)) starts ewog.
+        indented = 'ewogICJhbGciOiAiSFMyNTYiCn0.e30.MARKERsignaturepart'
+        self.assertEqual(redact_diagnostic(f'auth failed for {indented} retry'),
                          'auth failed for [redacted] retry')
     def test_pem_private_key_redacted(self):
         pem = '-----BEGIN RSA PRIVATE KEY-----\nMARKERKEYMATERIAL\n-----END RSA PRIVATE KEY-----'
@@ -91,6 +98,44 @@ class TestRedact(unittest.TestCase):
         self.assertNotIn('MARKERKEYTWO', out)
         self.assertNotIn('MARKERKEYTHREE', out)
         self.assertIn('done', out)
+        # Complete block inside one oversize delta: middle frame must not
+        # carry pure key material.
+        buf.truncate(0); buf.seek(0)
+        big = '-----BEGIN PRIVATE KEY-----\n' + 'MARKERKEYFOUR' + 'A' * 20000 + '\n-----END PRIVATE KEY-----\ndone'
+        c._emit('message', delta(big))
+        c.flush_events()
+        out = buf.getvalue()
+        self.assertNotIn('MARKERKEYFOUR', out)
+        self.assertIn('done', out)
+        # Split END delimiter, then a fresh turn must not be suppressed.
+        buf.truncate(0); buf.seek(0)
+        c._emit('message', delta('-----BEGIN PRIVATE KEY-----\n'))
+        c._emit('message', delta('MARKERKEYFIVE\n'))
+        c._emit('message', delta('-----END PRI'))
+        c._emit('message', delta('VATE KEY-----\ndone'))
+        c.flush_events()
+        c._emit('message', delta('normal diagnostic text'))
+        c.flush_events()
+        out = buf.getvalue()
+        self.assertNotIn('MARKERKEYFIVE', out)
+        self.assertIn('normal diagnostic text', out)
+        # Split BEGIN delimiter across deltas.
+        buf.truncate(0); buf.seek(0)
+        c._emit('message', delta('key: -----BEGIN PRIV'))
+        c._emit('message', delta('ATE KEY-----\nMARKERKEYSIX\n-----END PRIVATE KEY-----\ndone'))
+        c.flush_events()
+        out = buf.getvalue()
+        self.assertNotIn('MARKERKEYSIX', out)
+        self.assertIn('done', out)
+        # Truncated block at turn end does not suppress the next turn.
+        buf.truncate(0); buf.seek(0)
+        c._emit('message', delta('-----BEGIN PRIVATE KEY-----\nMARKERKEYSEVEN\n'))
+        c.flush_events()
+        c._emit('message', delta('next turn text'))
+        c.flush_events()
+        out = buf.getvalue()
+        self.assertNotIn('MARKERKEYSEVEN', out)
+        self.assertIn('next turn text', out)
 class TestCiWorkflowHardening(unittest.TestCase):
     def test_actions_pinned_permissions_readonly_doctor_unmasked(self):
         workflow = (Path(__file__).resolve().parent / '.github' / 'workflows' / 'ci.yml').read_text(encoding='utf-8')
