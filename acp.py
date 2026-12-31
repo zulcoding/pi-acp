@@ -181,10 +181,10 @@ _PEM_COMPLETE = re.compile(
     r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----', re.S)
 # A delta can end mid-delimiter; hold that bounded suffix for the next delta.
 _PEM_PARTIAL_BEGIN = re.compile(
-    r'(?:-{1,4}|-----B(?:E(?:G(?:I(?:N(?: [A-Z0-9 ]{0,24})?)?)?)?)?'
+    r'(?<!-)(?:-{1,5}|-----B(?:E(?:G(?:I(?:N(?: [A-Z0-9 ]{0,24})?)?)?)?)?'
     r'|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-{0,4})$')
 _PEM_PARTIAL_END = re.compile(
-    r'(?:-{1,4}|-----E(?:N(?:D(?: [A-Z0-9 ]{0,24})?)?)?'
+    r'(?<!-)(?:-{1,5}|-----E(?:N(?:D(?: [A-Z0-9 ]{0,24})?)?)?'
     r'|-----END [A-Z0-9 ]*PRIVATE KEY-{0,4})$')
 # Segment floors stay low: valid signed JWTs can carry tiny claim sets
 # (payload "{}" is "e30"), so only exclude dotted noise like "eyJ1.2.3".
@@ -611,7 +611,7 @@ class ACPClient:
                 if partial:
                     self._pem_tail = partial[0]
                     self._pem_tail_frame = (kind, copy.deepcopy(data))
-                return _REDACTED
+                return ''  # BEGIN delta already emitted the [redacted] marker
             self._pem_open = False
             text = _REDACTED + text[end.end():]
         # Complete blocks first: a block inside one oversize delta must not
@@ -622,6 +622,11 @@ class ACPClient:
         begin = _PEM_BEGIN.search(text)
         if begin is not None:
             self._pem_open = True
+            # The same delta may already end mid-END-delimiter.
+            partial = _PEM_PARTIAL_END.search(text, begin.end())
+            if partial:
+                self._pem_tail = partial[0]
+                self._pem_tail_frame = (kind, copy.deepcopy(data))
             return text[:begin.start()] + _REDACTED
         partial = _PEM_PARTIAL_BEGIN.search(text)
         if partial:
