@@ -1176,7 +1176,15 @@ class ACPClient:
                 try:
                     if update.get('sessionUpdate') == 'config_option_update':
                         model_now = self._reported_model(update)
-                        self._reported_thought(update)
+                        thought_now = self._reported_thought(update)
+                        # A setup-time full snapshot in the same response batch
+                        # is part of atomic setup evidence; it must not contradict
+                        # the response that authorized the configured lane.
+                        if setup_model is not None and model_now is not None and model_now != setup_model:
+                            raise RuntimeError('setup response and snapshot reported contradictory models')
+                        setup_thought = self._reported_thought(sess)
+                        if setup_thought is not None and thought_now is not None and thought_now != setup_thought:
+                            raise RuntimeError('setup response and snapshot reported contradictory thought levels')
                         config_now = {o['id']: o.get('currentValue') for o in update.get('configOptions') or []
                                       if isinstance(o, dict) and isinstance(o.get('id'), str)}
                         config_now['model'] = model_now
@@ -1188,6 +1196,8 @@ class ACPClient:
                         thought = self._thought_option(self.pre_session_options or [])
                         self.live_config = dict(self.live_config or {})
                         self.live_config[thought['id'] if thought else 'thought_level'] = mode
+                except RuntimeError:
+                    raise
                 except (ValueError, AttributeError, TypeError):
                     self.live_config = {}
             self.session_model = audit

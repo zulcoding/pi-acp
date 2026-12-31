@@ -122,6 +122,34 @@ class RequestTests(unittest.TestCase):
 
 
 class TimeoutSessionTests(unittest.TestCase):
+    def test_structured_rate_and_upstream_socket_errors_during_cancel_grace_keep_class(self):
+        for code, expected in ((429, 'rate_limit_429'), (503, 'upstream_503')):
+            with self.subTest(code=code):
+                source = fixtures.FAKE.replace("'long', 'ignore-cancel', 'drift-on-cancel'",
+                                              "'long', 'ignore-cancel', 'grace-structured', 'drift-on-cancel'")
+                source = source.replace("        if pending is not None and prompt == 'exit-on-cancel':", f"""        if pending is not None and prompt == 'grace-structured':
+            send(id=pending, error=dict(code={code}, message='service busy; socket hang up'))
+            pending = None
+        elif pending is not None and prompt == 'exit-on-cancel':""")
+                source = source.replace("ignore_cancel = prompt == 'ignore-cancel'",
+                                        "ignore_cancel = prompt in ('ignore-cancel', 'grace-structured')")
+                if code == 503:
+                    self.cleanup_session()
+                    self.setUp()
+                (self.root / 'fake.py').write_text(source)
+                self.env.update(PI_ACP_SILENCE_TIMEOUT='1', PI_ACP_SOL_MODEL='gpt-6.2-sol', PI_ACP_SOL_THOUGHT='high')
+                fixtures.SessionTests.start_sol(self)
+                cmd = [sys.executable, pi_subagent.__file__, 'send', 'task', '--prompt', 'grace-structured',
+                       '--wait', '--timeout', '2', '--max-resumes', '2']
+                proc = subprocess.run(cmd, env=self.env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                out = json.loads(proc.stdout)
+                row = out['result']
+                self.assertEqual((row['error_class'], row['terminal_proof']), (expected, 'prompt_response'))
+                self.assertEqual(out['resume_count'], 0)
+                self.assertEqual((self.root / 'count').read_text(), '1')
+                self.call('close', 'task', check=False)
+
     # Reuse the test harness but not SessionTests' test cases.
     setUp = fixtures.SessionTests.setUp
     cleanup_session = fixtures.SessionTests.cleanup_session

@@ -111,4 +111,29 @@ class AtomicEvidence(unittest.TestCase):
   with self.assertRaisesRegex(ValueError,'contradictory'):
    c._reported_model(dict(configOptions=cfg,currentModelId='other[high]'))
 
+ def test_setup_snapshot_conflict_in_same_batch_fails_before_prompt(self):
+  for method in ('new_session', 'load_session'):
+   with self.subTest(method=method):
+    c=ACPClient('pi',{},io.StringIO(),thought_level='max')
+    c.capabilities={'loadSession':True, 'sessionCapabilities':{'options':{}}}
+    c.session_options_supported=True
+    c.pre_session_options=OPTS
+    calls=[]
+    def request(m,p,t):
+     calls.append(m)
+     if m=='session/options': return dict(configOptions=OPTS)
+     if m in ('session/new','session/load'):
+      c._setup_pending=True
+      c.session_id='s1'
+      c._setup_updates.append(dict(sessionUpdate='config_option_update', configOptions=[
+       dict(id='model',currentValue='other'),dict(id='effort',currentValue='max')]))
+      return dict(sessionId='s1',configOptions=[dict(id='model',currentValue='sonnet'),
+                                               dict(id='effort',currentValue='max')])
+     raise AssertionError('unexpected setter or prompt')
+    c.request=request
+    args=('/tmp','sonnet',30) if method=='new_session' else ('s1','/tmp','sonnet',30)
+    with self.assertRaises(RuntimeError): getattr(c,method)(*args)
+    self.assertFalse(c.session_model.get('model_verified'))
+    self.assertNotIn('session/prompt',calls)
+
 if __name__=='__main__': unittest.main()
