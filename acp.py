@@ -338,6 +338,7 @@ class ACPClient:
         self._text_run_unsafe = False
         self._text_run_raw = bytearray()  # bounded original run, before stream substitutions
         self._credential_pending = set()
+        self._credential_label_tail = {}
         self.env, self.deadline, self.quiet = env or {}, deadline, quiet
         self.capabilities, self.agent_info, self.session_model = {}, None, {}
         self.session_options_supported = False
@@ -707,6 +708,7 @@ class ACPClient:
             self._release_pem_tails_locked()
             self._pem_state = {}
             self._credential_pending.clear()
+            self._credential_label_tail.clear()
 
     def _scrub_pem_stream(self, text, kind):
         state = self.__dict__.setdefault('_pem_state', {}).setdefault(
@@ -794,12 +796,15 @@ class ACPClient:
                         self._text_run_unsafe = _redact_non_pem(text) != text
             if kind in ('message', 'thought'):
                 text = self._scrub_pem_stream(text, kind)
-            if kind in self._credential_pending and text.strip():
-                if not _AUTH_SCHEME_ONLY.fullmatch(text):
-                    self._credential_pending.discard(kind)
-                text = _CREDENTIAL_CONTINUATION.sub(_REDACTED, text, count=1)
-            if _CREDENTIAL_TAIL.search(content['text']):
+            # Keep only a bounded suffix to recognize labels split across
+            # deltas separated by non-text events.
+            prior = self._credential_label_tail.get(kind, '')
+            combined = (prior + content['text'])[-256:]
+            if _CREDENTIAL_TAIL.search(combined):
                 self._credential_pending.add(kind)
+            self._credential_label_tail[kind] = combined[-128:]
+            if kind in self._credential_pending and text.strip():
+                text = _CREDENTIAL_CONTINUATION.sub(_REDACTED, text, count=1)
             if self._text_overflow:
                 return
             encoded = text.encode()
@@ -1123,7 +1128,9 @@ class ACPClient:
                 other_thought_ids = {o.get('id') for o in options if isinstance(o, dict)
                                      and isinstance(o.get('id'), str) and o.get('id') != thought_id
                                      and self._thought_option([o])}
-                if thought_id and thought_id not in self.live_config and other_thought_ids:
+                if thought_id and other_thought_ids and any(
+                        self.live_config.get(other_id) != self.live_config.get(thought_id)
+                        for other_id in other_thought_ids):
                     self.live_config = {}
                     return
                 self.live_config['model'] = model
@@ -1137,6 +1144,9 @@ class ACPClient:
                     self.live_config = {}
                     return
                 self.live_config[thought_id] = mode
+                aliases = [key for key in self.live_config if key in ('thought_level', 'effort', 'reasoning', 'reasoning_effort')]
+                if any(self.live_config[key] != mode for key in aliases):
+                    self.live_config = {}
         except (ValueError, AttributeError, TypeError):
             self.live_config = {}  # contradictory or malformed: block dispatch
 

@@ -174,7 +174,10 @@ for line in sys.stdin:
         if pending is not None and prompt == 'exit-on-cancel':
             sys.exit(0)
         if pending is not None and prompt == 'socket-on-cancel':
-            send(id=pending, error=dict(code=-32603, message='UND_ERR_SOCKET other side closed'))
+            status = os.environ.get('TEST_HTTP_REJECTION')
+            message = (f'HTTP {status} rejection: UND_ERR_SOCKET other side closed'
+                       if status else 'UND_ERR_SOCKET other side closed')
+            send(id=pending, error=dict(code=-32603, message=message))
             send(id=pending, result=dict(stopReason='cancelled'))  # stale reply for a finished request
             update('agent_message_chunk', content=dict(type='text', text='late message'))
             update('agent_thought_chunk', content=dict(type='text', text='late thought'))

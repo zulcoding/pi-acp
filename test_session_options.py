@@ -173,14 +173,19 @@ class AtomicEvidence(unittest.TestCase):
   self.assertTrue(c.session_model['thought_level_verified'])
   self.assertEqual(c.config_snapshot()['effort'],'high')
 
- def test_other_effort_snapshot_then_mode_update_blocks_dispatch_config(self):
+ def test_both_effort_aliases_low_then_mode_high_stays_blocked_until_snapshot(self):
   c=ACPClient('pi',{},io.StringIO(),thought_level='high')
   audit=dict(effective='gpt-6.2-sol',thought_option_id='effort')
   c.live_config={'model':'gpt-6.2-sol','effort':'high'}
   c._apply_config_update_locked(dict(sessionUpdate='config_option_update',configOptions=[
-   dict(id='model',currentValue='gpt-6.2-sol'),dict(id='reasoning_effort',currentValue='low')]),audit)
+   dict(id='model',currentValue='gpt-6.2-sol'),dict(id='effort',currentValue='low'),
+   dict(id='reasoning_effort',currentValue='low')]),audit)
   c._apply_config_update_locked(dict(sessionUpdate='current_mode_update',currentModeId='high'),audit)
   self.assertEqual(c.config_snapshot(),{})
+  c._apply_config_update_locked(dict(sessionUpdate='config_option_update',configOptions=[
+   dict(id='model',currentValue='gpt-6.2-sol'),dict(id='effort',currentValue='high'),
+   dict(id='reasoning_effort',currentValue='high')]),audit)
+  self.assertEqual(c.config_snapshot().get('effort'),'high')
 
  def test_setter_response_and_conflicting_snapshot_batch_is_wire_ordered(self):
   c=ACPClient('pi',{},io.StringIO(),thought_level='high')

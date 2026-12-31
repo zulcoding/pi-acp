@@ -169,6 +169,21 @@ class Coalesce(unittest.TestCase):
                 self.assertNotIn('fixture-password', out.getvalue())
                 self.assertEqual(rows[-1]['data']['content']['text'], 'safe next turn')
 
+    def test_split_credential_labels_survive_intervening_events(self):
+        for kind in ('message', 'thought', 'user_message'):
+            for label_parts in (('Author', 'ization: Basic '), ('OPENAI_', 'API_KEY=')):
+                with self.subTest(kind=kind, label=label_parts):
+                    c, out = client()
+                    c._emit(kind, dict(content=dict(type='text', text=label_parts[0])))
+                    c._emit('plan', dict(entries=[]))
+                    c._emit('usage', dict(used=1))
+                    other = {'message':'thought','thought':'user_message','user_message':'message'}[kind]
+                    c._emit(other, dict(content=dict(type='text', text='unrelated safe text')))
+                    c._emit(kind, dict(content=dict(type='text', text=label_parts[1])))
+                    c._emit(kind, dict(content=dict(type='text', text='fixture-secret-fragment')))
+                    c.flush_events()
+                    self.assertNotIn('fixture-secret-fragment', out.getvalue())
+
     def test_credential_value_across_intervening_events_is_redacted(self):
         for kind in ('message', 'thought', 'user_message'):
             with self.subTest(kind=kind):
