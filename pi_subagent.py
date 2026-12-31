@@ -11,7 +11,10 @@ import json
 import os
 import re
 import secrets
+import select
 import shutil
+import tempfile
+import time
 import subprocess
 import sys
 from pathlib import Path
@@ -244,6 +247,157 @@ def list_sessions(role=None):
             raise CallError(f"ACP list row {index} has invalid {field}; expected an object or null")
     sessions = [compact(row) for row in rows if role is None or row.get("role") == role]
     return {"ok": True, "count": len(sessions), "sessions": sessions}
+
+
+def require_reported_role(name, role):
+    """Optional guard against acting on the wrong session name.
+
+    Reported role only (like `list`): this is not lane verification and
+    does not prove model/thought; `send` still re-verifies fail-closed.
+    """
+    if role is None:
+        return
+    if role not in ROLES:
+        raise CallError(f"unknown role {role!r}", error_class="lane_blocked")
+    if call("status", name).get("role") != role:
+        raise CallError(f"session {name} does not report role {role}",
+                        error_class="lane_blocked")
+
+
+EVENTS_MAX_TAIL = 1000
+EVENTS_MAX_BYTES = 1_048_576  # 1 MiB stdout budget for one events read
+
+
+def _read_bounded(stream, budget, deadline):
+    """Read at most budget+1 bytes from a pipe; (data, exceeded).
+
+    Streaming cap, not post-capture truncation: the caller never holds
+    more than budget+chunk bytes however large the event log/rows are.
+    """
+    fd = stream.fileno()
+    data = b""
+    while len(data) <= budget:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        ready, _, _ = select.select([fd], [], [], remaining)
+        if not ready:
+            raise TimeoutError
+        chunk = os.read(fd, min(65536, budget + 1 - len(data)))
+        if not chunk:
+            return data, False
+        data += chunk
+    return data, True
+
+
+def session_events(name, tail=100, role=None):
+    """Bounded, redacted event tail without sending a prompt.
+
+    Raw `acp_session.py events` dumps the whole log by default; the
+    wrapper caps count (default 100, max EVENTS_MAX_TAIL) and bytes
+    (EVENTS_MAX_BYTES, streaming read) so a monitor/debug read cannot
+    flood its caller, and re-redacts each row even though the daemon
+    already redacts at write time. Over-budget output is truncated to
+    complete lines with `truncated: true`; malformed rows fail closed
+    without echoing their contents.
+    """
+    if isinstance(tail, bool) or not isinstance(tail, int) or not 1 <= tail <= EVENTS_MAX_TAIL:
+        raise CallError(f"events --tail must be an integer between 1 and {EVENTS_MAX_TAIL}")
+    require_reported_role(name, role)
+    try:
+        with tempfile.TemporaryFile() as stderr_file:
+            proc = subprocess.Popen(
+                [sys.executable, str(ACP), "events", name, "--tail", str(tail),
+                 "--max-bytes", str(EVENTS_MAX_BYTES)],
+                stdout=subprocess.PIPE, stderr=stderr_file, text=True,
+            )
+            try:
+                raw, truncated = _read_bounded(
+                    proc.stdout, EVENTS_MAX_BYTES, time.monotonic() + 120)
+                if truncated:
+                    proc.kill()
+                proc.wait(timeout=10)
+            except (TimeoutError, subprocess.TimeoutExpired):
+                proc.kill()
+                proc.wait()
+                raise CallError("ACP events subprocess timed out after 120s",
+                                status="subprocess_timeout", error_class="timeout") from None
+            except OSError:
+                proc.kill()
+                proc.wait()
+                raise
+            finally:
+                proc.stdout.close()
+            stderr_file.seek(0)
+            stderr_text = stderr_file.read().decode("utf-8", "replace")
+            if not truncated and proc.returncode == 0:
+                note = last_json(stderr_text)
+                truncated = isinstance(note, dict) and note.get("truncated") is True
+            if proc.returncode and not truncated:
+                reported = last_json(stderr_text)
+                details = reported if isinstance(reported, dict) and reported.get("error") else {}
+                raise CallError(details.get("error") or f"ACP events exited {proc.returncode}",
+                                error_class=details.get("error_class") or "adapter_error")
+    except OSError as exc:
+        raise CallError(f"could not run ACP events: {exc}") from None
+    if truncated:
+        raw = raw[:EVENTS_MAX_BYTES]
+        raw = raw[:raw.rfind(b"\n") + 1]  # complete lines only
+    events = []
+    for line in raw.decode("utf-8", "replace").splitlines():
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            raise CallError("ACP events returned a malformed event row") from None
+        if not isinstance(row, dict):
+            raise CallError("ACP events returned a malformed event row")
+        events.append(redact_secrets(row))
+    # Redaction can expand rows ([redacted] vs a short value), so enforce
+    # the same budget on the exact serialized response main() emits
+    # (ensure_ascii=False, envelope + schema fields included), newest kept.
+    def envelope(count, was_truncated):
+        return len(json.dumps(
+            {"ok": True, "name": name, "tail": tail, "count": count,
+             "truncated": was_truncated, "byte_budget": EVENTS_MAX_BYTES,
+             "events": [], "schema_version": SCHEMA_VERSION,
+             "error_class": "none"}, ensure_ascii=False).encode()) - 2
+
+    sizes = [len(json.dumps(event, ensure_ascii=False).encode()) for event in events]
+    drop = 0  # drop oldest first; a tail keeps the most recent rows
+    while drop < len(events):
+        kept = len(events) - drop
+        total = (envelope(kept, truncated or drop > 0) + sum(sizes[drop:])
+                 + 2 * max(0, kept - 1) + 2)
+        if total <= EVENTS_MAX_BYTES:
+            break
+        drop += 1
+        truncated = True
+    events = events[drop:]
+    return {"ok": True, "name": name, "tail": tail, "count": len(events),
+            "truncated": truncated, "byte_budget": EVENTS_MAX_BYTES,
+            "events": events}
+
+def decide_permission(name, request_id, token, decision, actor="local-cli", role=None):
+    """Answer one pending `ask` permission request via the wrapper.
+
+    The single-use token still binds the decision to that exact request
+    in the daemon; the wrapper adds the optional reported-role guard and
+    the equals form so a token starting with `-` parses as a value.
+    Approving can authorize writes -- it is a monitor decision, never
+    automatic, and the review lane's spawn-time blocks are unchanged.
+    """
+    if decision not in ("approve", "deny"):
+        raise CallError("decision must be approve or deny")
+    for label, value in (("request-id", request_id), ("token", token), ("actor", actor)):
+        if not isinstance(value, str) or not value:
+            raise CallError(f"permission --{label} must be a non-empty string")
+    require_reported_role(name, role)
+    result = call("permission", name, "--request-id", request_id,
+                  f"--token={token}", "--decision", decision, "--actor", actor)
+    result = redact_secrets({k: v for k, v in result.items() if k != "token"})
+    return {"ok": True, "name": name, "decision": decision, **result}
 
 
 def verify_lane(state, role=None, instance=None):
@@ -1071,6 +1225,20 @@ def main():
                         "kept history is model-readable in an active session")
     p.add_argument("--timeout", type=positive, default=DEFAULT_WAIT)
 
+    p = sub.add_parser("events", help="read a bounded, redacted event tail without sending a prompt")
+    p.add_argument("name")
+    p.add_argument("--tail", type=positive, default=100,
+                   help="events to return (default 100, max 1000, 1 MiB byte budget; raw acp_session.py events is unbounded)")
+    p.add_argument("--role", choices=ROLES, help="require the session to report this role")
+
+    p = sub.add_parser("permission", help="approve/deny one pending ask permission request (single-use token)")
+    p.add_argument("name")
+    p.add_argument("--request-id", required=True)
+    p.add_argument("--token", required=True, help="single-use token from status pending_permissions; equals form keeps a leading dash in the value")
+    p.add_argument("--decision", choices=("approve", "deny"), required=True)
+    p.add_argument("--actor", default="local-cli")
+    p.add_argument("--role", choices=ROLES, help="require the session to report this role")
+
     for cmd in ("status", "close", "cancel"):
         p = sub.add_parser(cmd)
         p.add_argument("name")
@@ -1102,6 +1270,10 @@ def main():
         out = run(a.role, a.name, a.cwd, a.permission, a.prompt, a.file, a.timeout, a.close, a.max_resumes or 0, a.permission_scope)
     elif a.cmd == "undo":
         out = undo(a.name, a.to, a.turns, a.timeout, a.allow_active_reseed)
+    elif a.cmd == "events":
+        out = session_events(a.name, a.tail, a.role)
+    elif a.cmd == "permission":
+        out = decide_permission(a.name, a.request_id, a.token, a.decision, a.actor, a.role)
     elif a.cmd == "list":
         out = list_sessions(a.role)
     elif a.cmd == "resume":
