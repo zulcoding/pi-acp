@@ -1,4 +1,5 @@
-import io, unittest
+import io, json, queue, threading, unittest
+from types import SimpleNamespace
 from acp import ACPClient
 OPTS=[dict(id='model',category='model',currentValue='opus',options=[dict(value='opus'),dict(value='sonnet')]),
       dict(id='effort',category='thought_level',currentValue='default',options=[dict(value='high'),dict(value='max')])]
@@ -110,6 +111,51 @@ class AtomicEvidence(unittest.TestCase):
   self.assertEqual(c._reported_model(dict(configOptions=cfg,currentModelId='good[high]')),'good')
   with self.assertRaisesRegex(ValueError,'contradictory'):
    c._reported_model(dict(configOptions=cfg,currentModelId='other[high]'))
+
+ def test_reader_binds_implicit_load_identity_before_following_snapshot(self):
+  wire = queue.Queue()
+  processed = threading.Event()
+  c = ACPClient('pi', {}, io.StringIO(), thought_level='max')
+  c.capabilities = {'loadSession': True, 'sessionCapabilities': {'options': {}}}
+  c.proc = SimpleNamespace(stdout=iter(wire.get, None))
+  handle = c._handle_notification
+  def notification(msg):
+   handle(msg)
+   processed.set()
+  c._handle_notification = notification
+  def send(msg, deadline):
+   method = msg['method']
+   if method == 'session/options':
+    result = dict(configOptions=OPTS)
+   else:
+    self.assertEqual(method, 'session/load')
+    self.assertEqual(msg['params']['sessionId'], 's1')
+    result = dict(configOptions=[dict(id='model', currentValue='sonnet'), dict(id='effort', currentValue='max')])
+   wire.put(json.dumps(dict(jsonrpc='2.0', id=msg['id'], result=result)))
+   if method == 'session/load':
+    wire.put(json.dumps(dict(jsonrpc='2.0', method='session/update', params=dict(sessionId='s1', update=dict(
+     sessionUpdate='config_option_update', configOptions=[dict(id='model', currentValue='different-model'),
+                                                          dict(id='effort', currentValue='max')])))))
+    self.assertTrue(processed.wait(2), 'reader did not handle the update before setup continued')
+  c._send = send
+  reader = threading.Thread(target=c._reader, daemon=True)
+  reader.start()
+  try:
+   with self.assertRaisesRegex(RuntimeError, 'contradictory models'):
+    c.load_session('s1', '/tmp', 'sonnet', 10)
+   self.assertEqual(c.session_id, 's1')
+   self.assertFalse(c.session_model.get('model_verified'))
+  finally:
+   wire.put(None)
+   reader.join(2)
+   self.assertFalse(reader.is_alive())
+
+ def test_load_response_cannot_rebind_session_identity(self):
+  c = ACPClient('pi', {}, io.StringIO())
+  c.capabilities = {'loadSession': True}
+  c.request = lambda *args: {'sessionId': 'different-session'}
+  with self.assertRaisesRegex(ValueError, 'different session identity'):
+   c.load_session('s1', '/tmp', 'sonnet', 10)
 
  def test_setup_snapshot_conflict_in_same_batch_fails_before_prompt(self):
   for method in ('new_session', 'load_session'):

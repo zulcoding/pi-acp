@@ -38,7 +38,7 @@ def update(kind, **data):
 
 def config(model=None, thought=None):
     return [dict(id='model', currentValue=model or review_model),
-            dict(id='thought_level', currentValue=thought or review_thought)]
+            dict(id=os.environ.get('TEST_THOUGHT_ID', 'thought_level'), currentValue=thought or review_thought)]
 
 def finish(stop='end_turn', choice=''):
     global pending
@@ -50,6 +50,13 @@ for line in sys.stdin:
     m = json.loads(line)
     method, rid, p = m.get('method'), m.get('id'), m.get('params', {})
     if method == 'initialize':
+        if os.environ.get('TEST_HOLD_STARTUP'):
+            import time
+            root = Path(os.environ['TEST_CWD'])
+            (root / 'startup-running').touch()
+            until = time.monotonic() + 5
+            while not (root / 'release-startup').exists() and time.monotonic() < until:
+                time.sleep(0.02)
         result = dict(protocolVersion=1, agentCapabilities=dict(loadSession=True, promptCapabilities={}),
                       agentInfo=dict(name='fake', version='1'), _meta=dict(steering=dict(supported=True)))
     elif method == 'session/new':
@@ -81,6 +88,14 @@ for line in sys.stdin:
             result['models']['currentModelId'] = review_model
             result['configOptions'] = config()
             update('usage_update', used=1000, size=272000)
+            if os.environ.get('TEST_LOAD_CONFLICT'):
+                # One wire batch, with a normal load result that has no sessionId.
+                response = dict(jsonrpc='2.0', id=rid, result=result)
+                snapshot = dict(jsonrpc='2.0', method='session/update', params=dict(
+                    sessionId=sid, update=dict(sessionUpdate='config_option_update',
+                                               configOptions=config(model='different-model'))))
+                print(json.dumps(response) + '\\n' + json.dumps(snapshot), flush=True)
+                continue
     elif method == 'session/set_model':
         if p['modelId'] == 'bad':
             send(id=rid, error=dict(code=-32602, message='bad model'))
@@ -116,6 +131,8 @@ for line in sys.stdin:
             if prompt == 'conflicting-config':
                 update('config_option_update', configOptions=config(), currentModelId='different-model')
             if prompt == 'mode-drift':
+                if os.environ.get('TEST_THOUGHT_ID') == 'effort':
+                    update('config_option_update', configOptions=config())
                 update('current_mode_update', currentModeId='low')
             if prompt.endswith('Then wait for the next instruction.'):
                 if os.environ.get('TEST_HOLD_SEED'):
@@ -391,6 +408,37 @@ class SessionTests(unittest.TestCase):
         self.assertIn('thought setter', result.stderr)
         self.assertEqual((self.root / 'count').read_text(), '1')
 
+    def test_load_without_id_preserves_conflicting_snapshot_and_blocks_dispatch(self):
+        model = self.env['PI_ACP_SOL_MODEL']
+        thought = self.env['PI_ACP_SOL_THOUGHT']
+        self.start_sol()
+        self.send('before', True)
+        self.call('close', 'task')
+        self.env['TEST_LOAD_CONFLICT'] = '1'
+        # Also advertise options so the setup response itself verifies the lane;
+        # there is no later setter that could legitimately repair a snapshot.
+        path = self.root / 'fake.py'
+        source = path.read_text().replace("    elif method == 'session/new':", f"""    elif method == 'session/options':
+        result = dict(configOptions=config(model={model!r}, thought={thought!r}))
+        for opt in result['configOptions']:
+            opt['options'] = [dict(value=opt['currentValue'])]
+    elif method == 'session/new':""")
+        source = source.replace('loadSession=True, promptCapabilities={}',
+                                'loadSession=True, promptCapabilities={}, sessionCapabilities=dict(options={})')
+        path.write_text(source)
+        self.addCleanup(self.call, 'close', 'task', check=False)
+        resumed = self.wrapper('resume', 'task', '--timeout', '5')
+        if resumed.returncode == 0:
+            # An update processed after readiness must still block dispatch.
+            self.until(lambda: any(e['type'] == 'config' and 'different-model' in str(e['data'])
+                                   for e in self.rows('events.jsonl')))
+            blocked = self.wrapper('send', 'task', '--prompt', 'not sent', '--wait')
+            self.assertEqual(blocked.returncode, 1, blocked.stdout)
+            self.assertEqual(json.loads(blocked.stderr)['error_class'], 'lane_blocked')
+        else:
+            self.assertIn('contradictory models', resumed.stderr)
+        self.assertEqual((self.root / 'count').read_text(), '1')
+
     def test_empty_targeted_cancel_does_not_signal_or_skip_turns(self):
         self.start()
         active = self.send('long')['turn_id']
@@ -494,6 +542,32 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 143, err)
         self.assertEqual((out, err), ('', ''))
         self.assertEqual(self.call('status', 'fork')['status'], 'closed')
+        self.assertFalse(list(self.root.glob('pi-acp-seed-*')))
+        self.assertEqual(self.call('status', 'task')['status'], 'idle')
+
+    def test_undo_sigterm_during_fork_startup_closes_without_seeding(self):
+        self.start_sol()
+        self.send('keep', True)
+        self.send('drop', True)
+        self.env['TEST_HOLD_STARTUP'] = '1'
+        self.env['TMPDIR'] = str(self.root)
+        self.addCleanup(self.call, 'close', 'fork', check=False)
+        with subprocess.Popen([sys.executable, pi_subagent.__file__, 'undo', 'task', '--to', 'fork',
+                               '--timeout', '7'], env=self.env, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True, start_new_session=True) as proc:
+            try:
+                self.until(lambda: (self.root / 'startup-running').exists())
+                os.killpg(proc.pid, signal.SIGTERM)
+            finally:
+                (self.root / 'release-startup').touch()
+            out, err = proc.communicate(timeout=15)
+        self.assertEqual(proc.returncode, 143, err)
+        self.assertEqual((out, err), ('', ''))
+        fork = self.call('status', 'fork')
+        self.assertEqual(fork['status'], 'closed')
+        self.assertIs(fork['adapter_cleanup_confirmed'], True)
+        rows = (self.path.parent / 'fork' / 'transcript.jsonl').read_text().splitlines()
+        self.assertFalse(any(json.loads(row)['role'] == 'user' for row in rows))
         self.assertFalse(list(self.root.glob('pi-acp-seed-*')))
         self.assertEqual(self.call('status', 'task')['status'], 'idle')
 
@@ -633,6 +707,25 @@ class SessionTests(unittest.TestCase):
         self.assertIs(self.call('status', 'task')['lane']['verified'], False)
         blocked = self.wrapper('send', 'task', '--prompt', 'not sent')
         self.assertEqual(blocked.returncode, 1)
+        self.assertEqual(json.loads(blocked.stderr)['error_class'], 'lane_blocked')
+        self.assertEqual((self.root / 'count').read_text(), '1')
+
+    def test_live_mode_drift_uses_setter_discovered_effort(self):
+        self.env['TEST_THOUGHT_ID'] = 'effort'
+        src = self.root / 'fake.py'
+        # Force the effort setter so the verified ID comes from its response,
+        # not session/options (which this fixture does not advertise).
+        src.write_text(src.read_text().replace("review_thought = 'high'", "review_thought = 'low'"))
+        state = self.start_sol()
+        self.assertEqual(state['model_audit']['thought_option_id'], 'effort')
+        self.assertEqual(state['model_audit']['thought_verification_source'], 'setter_response')
+        self.assertIs(state['lane']['verified'], True)
+        self.send('mode-drift', True)
+        lane = self.call('status', 'task')['lane']
+        self.assertEqual(lane['thought'], 'low')
+        self.assertIs(lane['verified'], False)
+        blocked = self.wrapper('send', 'task', '--prompt', 'not sent', '--wait')
+        self.assertEqual(blocked.returncode, 1, blocked.stdout)
         self.assertEqual(json.loads(blocked.stderr)['error_class'], 'lane_blocked')
         self.assertEqual((self.root / 'count').read_text(), '1')
 

@@ -229,6 +229,14 @@ def read_state(path):
     return json.loads((path / 'state.json').read_text(encoding='utf-8'))
 
 
+def provider_rejection(text):
+    if re.search(r'(?<![\w./-])429(?![\w/-]|\.\w)|rate[ _-]?limit|too[ _-]?many[ _-]?requests', text, re.I):
+        return 'rate_limit_429'
+    if re.search(r'(?<![\w./-])503(?![\w/-]|\.\w)|service[ _-]?unavailable', text, re.I):
+        return 'upstream_503'
+    return None
+
+
 def classify_error(error=None, stop=None):
     if stop in ('context_blocked', 'lane_blocked'):
         return stop
@@ -244,9 +252,12 @@ def classify_error(error=None, stop=None):
             return 'rate_limit_429'
         if str(code) == '503':
             return 'upstream_503'
-        # Provider RPC failures are authoritative; incidental socket wording
-        # must not turn a rejected request into a resumable transport failure.
-        if code is not None and (not isinstance(code, int) or code >= 0):
+        # Adapters can wrap HTTP failures in a generic negative JSON-RPC
+        # code. Explicit provider rejection still takes priority over socket wording.
+        rejection = provider_rejection(error.adapter_message)
+        if rejection:
+            return rejection
+        if code >= 0:
             return 'adapter_error'
         if re.search(r'(?<![\w./\\-])(?:und_err_socket|other side closed|econnreset|socket hang up|connection reset)(?![\w/\\-])',
                      error.adapter_message, re.I):
@@ -258,10 +269,9 @@ def classify_error(error=None, stop=None):
     text = str(error or '').lower()
     if str(code) in ('429', '503'):
         return 'rate_limit_429' if str(code) == '429' else 'upstream_503'
-    if re.search(r'(?<![\w./-])429(?![\w/-]|\.\w)|rate[ _-]?limit|too[ _-]?many[ _-]?requests', text):
-        return 'rate_limit_429'
-    if re.search(r'(?<![\w./-])503(?![\w/-]|\.\w)|service[ _-]?unavailable', text):
-        return 'upstream_503'
+    rejection = provider_rejection(text)
+    if rejection:
+        return rejection
     if re.search(r'timed?\s*out|time[ _-]?out|deadline exceeded', text):
         return 'timeout'
     if re.search(r'context[ _-]blocked|context headroom|no fresh context', text):

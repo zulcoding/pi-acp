@@ -196,6 +196,17 @@ _PEM_OVERLIMIT_END = re.compile(r'-----END [A-Z0-9 ]{25,}\Z')
 # (payload "{}" is "e30"), so only exclude dotted noise like "eyJ1.2.3".
 # Header prefixes cover '{"', '{ "' and '{\n"' JSON spellings.
 _JWT = re.compile(r'\b(?:eyJ|eyAi|ewoi|ewog)[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{2,}(?![A-Za-z0-9_-])')
+_CREDENTIAL_TAIL = re.compile(
+    r'\b(?:authorization|api[-_ ]?key|cookie|token|password|secret|credential)\s*[:=]?\s*(?:bearer|basic)?\s*$',
+    re.I)
+_CREDENTIAL_CONTINUATION = re.compile(r'^\s*\S[^\r\n]*')
+_AUTH_SCHEME_ONLY = re.compile(r'\s*(?:bearer|basic)\s*', re.I)
+
+
+def _redact_non_pem(text):
+    text = _SECRET_VALUE.sub(_redact_scalar, _redact_headers(text))
+    text = _URL_USERINFO.sub(rf'\1:{_REDACTED}\2', text)
+    return _JWT.sub(_REDACTED, text)
 
 
 def redact_diagnostic(text):
@@ -203,9 +214,7 @@ def redact_diagnostic(text):
     text = _PEM_PRIVATE_KEY.sub(_REDACTED, text)
     if _PEM_END.search(text):
         text = _PEM_ORPHAN_END.sub(_REDACTED, text)
-    text = _SECRET_VALUE.sub(_redact_scalar, _redact_headers(text))
-    text = _URL_USERINFO.sub(rf'\1:{_REDACTED}\2', text)
-    return _JWT.sub(_REDACTED, text)
+    return _redact_non_pem(text)
 
 
 def redact_secrets(obj):
@@ -229,6 +238,7 @@ READONLY_TOOL_KINDS = frozenset(('read', 'search', 'fetch', 'think'))
 COALESCE_MAX_CHUNKS = 32
 COALESCE_MAX_BYTES = 8192
 REDACTION_MAX_FRAMES = 64  # never emit unredacted prefixes of over-budget runs
+SETUP_MAX_CONFIG_UPDATES = 128
 SAME_SESSION_PROOFS = ('prompt_response', 'cancel_ack')
 PROMPT_STOPS = ('end_turn', 'max_tokens', 'max_turn_requests', 'refusal', 'cancelled')
 TURN_UPDATES = frozenset(('agent_message_chunk', 'agent_thought_chunk', 'user_message_chunk',
@@ -321,9 +331,8 @@ class ACPClient:
         self._coalesce = None  # [data, chunks, bytes] contiguous delta buffer
         self._text_frames = []
         self._text_run_kind = self._text_overflow = None
-        self._text_deltas = []
-        self._text_streams = {}
-        self._credential_pending = False
+        self._text_run_unsafe = False
+        self._credential_pending = set()
         self.env, self.deadline, self.quiet = env or {}, deadline, quiet
         self.capabilities, self.agent_info, self.session_model = {}, None, {}
         self.session_options_supported = False
@@ -350,6 +359,7 @@ class ACPClient:
         self.live_config = None
         self._setup_pending = False
         self._setup_updates = []
+        self._setup_cutoff = None  # index of the first setter's request in setup evidence
         self.steering_supported = False
 
     def remaining(self, cap):
@@ -429,8 +439,13 @@ class ACPClient:
                 self.terminal_proof = 'uncertain'
                 raise RuntimeError('adapter unavailable for prompt: prior termination unconfirmed')
             rid, self.next_id = self.next_id, self.next_id + 1
-            slot = [threading.Event(), None, None, None, method]  # event, result, error, proof, method
+            # event, result, error, proof, method, requested load ID
+            slot = [threading.Event(), None, None, None, method,
+                    params.get('sessionId') if method == 'session/load' else None]
             self.pending[rid] = slot
+            if (self._setup_pending and self._setup_cutoff is None
+                    and method in ('session/set_config_option', 'session/set_model')):
+                self._setup_cutoff = len(self._setup_updates)
         try:
             message = dict(jsonrpc='2.0', id=rid, method=method, params=params)
             if prompt:
@@ -552,10 +567,19 @@ class ACPClient:
                         if slot:
                             slot[1:3] = msg.get('result'), msg.get('error')
                             if slot[4] in ('session/new', 'session/load') and msg.get('error') is None:
-                                result = msg.get('result')
-                                if isinstance(result, dict) and isinstance(result.get('sessionId'), str):
-                                    self.session_id = result['sessionId']
+                                # A load response need not echo the ID. Bind the
+                                # requested session before reading any following update.
+                                try:
+                                    session_id = self._setup_session_id(slot[1], slot[5])
+                                except ValueError:
+                                    pass  # the setup caller validates the same response
+                                else:
+                                    self.session_id = session_id
+                                    self.session_model = {}
+                                    self.live_config = None
                                     self._setup_pending = True
+                                    self._setup_updates = []
+                                    self._setup_cutoff = None
                             if slot is self.prompt_slot:
                                 result, error = slot[1:3]
                                 stop = result.get('stopReason') if isinstance(result, dict) else None
@@ -620,15 +644,12 @@ class ACPClient:
         frames, overflow = self._text_frames, self._text_overflow
         self._text_run_kind = self._text_overflow = None
         self._text_frames = []
-        deltas, self._text_deltas = self._text_deltas, []
-        self._text_streams.pop(kind, None)
+        unsafe, self._text_run_unsafe = self._text_run_unsafe, False
         if overflow:
             self._emit_locked(kind, dict(content=dict(type='text', text=_REDACTED)))
         elif frames:
             joined = ''.join(frame['content']['text'] for frame in frames)
-            safe = all(redact_diagnostic(delta) == delta for delta in deltas)
-            safe = safe and redact_diagnostic(joined) == joined
-            if not safe:
+            if unsafe or redact_diagnostic(joined) != joined:
                 for frame in frames:
                     frame['content']['text'] = _REDACTED
             for frame in frames:
@@ -655,6 +676,7 @@ class ACPClient:
             # Release bounded PEM delimiter fragments before the turn boundary.
             self._release_pem_tails_locked()
             self._pem_state = {}
+            self._credential_pending.clear()
 
     def _scrub_pem_stream(self, text, kind):
         state = self.__dict__.setdefault('_pem_state', {}).setdefault(
@@ -710,9 +732,8 @@ class ACPClient:
             self.__dict__.setdefault('_text_run_kind', None)
             self.__dict__.setdefault('_text_overflow', None)
             self.__dict__.setdefault('_coalesce', None)
-            self.__dict__.setdefault('_text_deltas', [])
-            self.__dict__.setdefault('_text_streams', {})
-            self.__dict__.setdefault('_credential_pending', False)
+            self.__dict__.setdefault('_text_run_unsafe', False)
+            self.__dict__.setdefault('_credential_pending', set())
             content = data.get('content') if isinstance(data, dict) else None
             text = (content.get('text') if kind in ('message', 'thought', 'user_message')
                     and isinstance(content, dict) and content.get('type') == 'text' else None)
@@ -728,20 +749,22 @@ class ACPClient:
                 self._release_pem_tails_locked()
                 self._emit_locked(kind, data)
                 return
+            self._text_run_kind = kind
+            # Check the original delta before continuation replacement can
+            # hide a label. The PEM state machine handles delimited key blocks
+            # separately so text around those blocks can still be preserved.
+            if not self._text_overflow and not self._text_run_unsafe:
+                self._text_run_unsafe = _redact_non_pem(text) != text
             if kind in ('message', 'thought'):
                 text = self._scrub_pem_stream(text, kind)
-            prior_pending = self._credential_pending
-            if prior_pending:
-                self._credential_pending = False
-                if text:
-                    text = re.sub(r'^\s*[^\s,;&]+', _REDACTED, text, count=1)
-            raw = content.get('text', '')
-            if re.search(r'(?:authorization|proxy-authorization|api[-_ ]?key|token|password|secret)\s*[:=]?\s*(?:bearer|basic)?\s*$', raw, re.I):
-                self._credential_pending = True
-            self._text_run_kind = kind
+            if kind in self._credential_pending and text.strip():
+                if not _AUTH_SCHEME_ONLY.fullmatch(text):
+                    self._credential_pending.discard(kind)
+                text = _CREDENTIAL_CONTINUATION.sub(_REDACTED, text, count=1)
+            if _CREDENTIAL_TAIL.search(content['text']):
+                self._credential_pending.add(kind)
             if self._text_overflow:
                 return
-            self._text_deltas.append(text)
             encoded = text.encode()
             if len(encoded) > REDACTION_MAX_FRAMES * COALESCE_MAX_BYTES:
                 self._coalesce = None
@@ -782,34 +805,14 @@ class ACPClient:
                     if not isinstance(text, str):
                         raise ValueError('invalid text chunk')
                     self.text_parts.append(text)
-                if self._setup_pending and kind in ('config_option_update', 'current_mode_update'):
-                    self._setup_updates.append(update)
-                if kind == 'current_mode_update':
-                    try:
-                        mode = update.get('currentModeId')
-                        if not isinstance(mode, str) or not mode:
-                            raise ValueError('invalid current mode')
-                        self.live_config = dict(self.live_config or {})
-                        thought = self._thought_option(self.pre_session_options or [])
-                        if thought:
-                            self.live_config[thought['id']] = mode
-                        elif self.agent == 'pi':
-                            self.live_config['thought_level'] = mode
-                    except (ValueError, AttributeError, TypeError):
-                        self.live_config = {}
-                elif kind == 'config_option_update':
-                    # Config option updates are full snapshots (ACP replaces the list).
-                    # Ignore pre-session announcements; setup response verifies the config.
-                    if self.session_id is not None:
-                        try:
-                            options = update.get('configOptions') or []
-                            model = self._reported_model(update)
-                            self._reported_thought(update)
-                            self.live_config = {o['id']: o.get('currentValue') for o in options
-                                                if isinstance(o, dict) and isinstance(o.get('id'), str)}
-                            self.live_config['model'] = model
-                        except (ValueError, AttributeError, TypeError):
-                            self.live_config = {}  # contradictory or malformed: block dispatch
+                if kind in ('config_option_update', 'current_mode_update'):
+                    if self._setup_pending:
+                        # Replay once, under the reader lock, when the verified
+                        # option ID is known. Never replay over newer live updates.
+                        if len(self._setup_updates) <= SETUP_MAX_CONFIG_UPDATES:
+                            self._setup_updates.append(update)
+                    elif self.session_id is not None:
+                        self._apply_config_update_locked(update, self.session_model)
                 elif kind == 'usage_update':
                     self._update_usage_locked(update, session_id)
                 self._emit(EVENT_MAP.get(kind, kind), update)
@@ -1004,6 +1007,17 @@ class ACPClient:
                 entries.append(dict(configId=cid, value=desired[cid]))
         return entries
 
+    @staticmethod
+    def _setup_session_id(response, requested=None):
+        if not isinstance(response, dict):
+            raise ValueError('invalid session setup response')
+        session_id = response.get('sessionId', requested)
+        if not isinstance(session_id, str) or not session_id:
+            raise ValueError('invalid session setup identity')
+        if requested is not None and session_id != requested:
+            raise ValueError('load response reported a different session identity')
+        return session_id
+
     def new_session(self, cwd, model, timeout):
         self.probe_session_options(cwd, timeout)
         entries = self._initial_config_entries(model)
@@ -1011,7 +1025,8 @@ class ACPClient:
         if entries:
             params['configOptions'] = entries
         sess = self.request('session/new', params, min(timeout, 180))
-        self._configure_session(sess['sessionId'], sess, model, timeout, 'session_new', initial_entries=entries)
+        self._configure_session(self._setup_session_id(sess), sess, model, timeout, 'session_new',
+                                initial_entries=entries)
 
     def load_session(self, session_id, cwd, model, timeout):
         if self.capabilities.get('loadSession') is not True:
@@ -1022,7 +1037,8 @@ class ACPClient:
         if entries:
             params['configOptions'] = entries
         sess = self.request('session/load', params, min(timeout, 180))
-        self._configure_session(session_id, sess, model, timeout, 'session_load', initial_entries=entries)
+        self._configure_session(self._setup_session_id(sess, session_id), sess, model, timeout, 'session_load',
+                                initial_entries=entries)
 
     def _reported_model(self, response):
         options = [c.get('currentValue') for c in (response.get('configOptions') or [])
@@ -1047,6 +1063,8 @@ class ACPClient:
         options = response.get('configOptions') or []
         reports = [c.get('currentValue') for c in options
                    if (option_id is not None and c.get('id') == option_id) or self._thought_option([c])]
+        explicit = next((c.get('currentValue') for c in options
+                         if option_id is not None and c.get('id') == option_id), None)
         if self.agent == 'pi':
             # Pi's legacy mode is its thinking level. It cannot substitute
             # for the requested config ID, but must agree if reported.
@@ -1054,14 +1072,35 @@ class ACPClient:
                                        response.get('currentModeId')) if v is not None)
         if any(not isinstance(v, str) or not v or v != reports[0] for v in reports):
             raise ValueError('adapter reported contradictory effective thought levels')
-        return next((c['currentValue'] for c in options if option_id is not None and c.get('id') == option_id), None)
+        return explicit if option_id is not None else (reports[0] if reports else None)
+
+    def _apply_config_update_locked(self, update, audit):
+        thought_id = audit.get('thought_option_id')
+        try:
+            if update['sessionUpdate'] == 'config_option_update':
+                # ACP config option updates are full snapshots, not patches.
+                options = update.get('configOptions') or []
+                model = self._reported_model(update)
+                self._reported_thought(update, thought_id)
+                self.live_config = {o['id']: o.get('currentValue') for o in options
+                                    if isinstance(o, dict) and isinstance(o.get('id'), str)}
+                self.live_config['model'] = model
+            else:
+                if self.agent != 'pi':
+                    return  # ACP modes are not generally thinking levels
+                mode = update.get('currentModeId')
+                if not isinstance(mode, str) or not mode:
+                    raise ValueError('invalid current mode')
+                if self.live_config is None:
+                    self.live_config = {'model': audit.get('effective')}
+                self.live_config[thought_id or 'thought_level'] = mode
+        except (ValueError, AttributeError, TypeError):
+            self.live_config = {}  # contradictory or malformed: block dispatch
 
     def _configure_session(self, session_id, sess, model, timeout, event, initial_entries=None):
         with self.lock:
             self.session_id = session_id
             self.session_model = {}  # never expose a previous setup as evidence for this one
-            pending_updates, self._setup_updates = self._setup_updates, []
-            self._setup_pending = False
         options = sess.get('configOptions') or []
         ids = [c.get('id') for c in options]
         models = sess.get('models') or {}
@@ -1172,34 +1211,23 @@ class ACPClient:
                 self._emit('thought_level_set_failed', dict(thought_level=self.thought_level, error=redact_diagnostic(str(e))[:300]))
                 raise
         with self.lock:
-            for update in pending_updates:
-                try:
-                    if update.get('sessionUpdate') == 'config_option_update':
-                        model_now = self._reported_model(update)
-                        thought_now = self._reported_thought(update)
-                        # A setup-time full snapshot in the same response batch
-                        # is part of atomic setup evidence; it must not contradict
-                        # the response that authorized the configured lane.
-                        if setup_model is not None and model_now is not None and model_now != setup_model:
-                            raise RuntimeError('setup response and snapshot reported contradictory models')
-                        setup_thought = self._reported_thought(sess)
-                        if setup_thought is not None and thought_now is not None and thought_now != setup_thought:
-                            raise RuntimeError('setup response and snapshot reported contradictory thought levels')
-                        config_now = {o['id']: o.get('currentValue') for o in update.get('configOptions') or []
-                                      if isinstance(o, dict) and isinstance(o.get('id'), str)}
-                        config_now['model'] = model_now
-                        self.live_config = config_now
-                    elif update.get('sessionUpdate') == 'current_mode_update':
-                        mode = update.get('currentModeId')
-                        if not isinstance(mode, str) or not mode:
-                            raise ValueError('invalid current mode')
-                        thought = self._thought_option(self.pre_session_options or [])
-                        self.live_config = dict(self.live_config or {})
-                        self.live_config[thought['id'] if thought else 'thought_level'] = mode
-                except RuntimeError:
-                    raise
-                except (ValueError, AttributeError, TypeError):
-                    self.live_config = {}
+            updates, self._setup_updates = self._setup_updates, []
+            cutoff, self._setup_cutoff = self._setup_cutoff, None
+            self._setup_pending = False
+            if len(updates) > SETUP_MAX_CONFIG_UPDATES:
+                raise RuntimeError('too many configuration updates during session setup')
+            initial_thought = self._reported_thought(sess) if self.thought_level and updates else None
+            for index, update in enumerate(updates):
+                if update['sessionUpdate'] == 'config_option_update' and (cutoff is None or index < cutoff):
+                    # These snapshots precede any explicit change by a setter;
+                    # they are part of the setup response's evidence.
+                    model_now = self._reported_model(update)
+                    thought_now = self._reported_thought(update) if self.thought_level else None
+                    if setup_model is not None and model_now is not None and model_now != setup_model:
+                        raise RuntimeError('setup response and snapshot reported contradictory models')
+                    if initial_thought is not None and thought_now is not None and thought_now != initial_thought:
+                        raise RuntimeError('setup response and snapshot reported contradictory thought levels')
+                self._apply_config_update_locked(update, audit)
             self.session_model = audit
 
     def usage_snapshot(self):

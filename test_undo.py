@@ -1,9 +1,12 @@
 import fcntl
+import io
 import json
 import os
+import signal
 import stat
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import Mock, patch
 import acp_session
@@ -118,7 +121,7 @@ class UndoTurns(unittest.TestCase):
         info={**INFO,"permission":"allow"}
         for opt_in,expected in ((False,"deny"),(True,"allow")):
             with patch.object(ps,"call",return_value=STATE), patch.object(ps,"verify_lane",return_value=info), \
-                 patch.object(ps,"spawn",side_effect=lambda r,n,c,perm,t,scope: {"lane_instance":"i1","permission":perm,"permission_scope":scope,"lane_verified":True}) as sp, \
+                 patch.object(ps,"spawn",side_effect=lambda r,n,c,perm,t,scope,**kw: {"lane_instance":"i1","permission":perm,"permission_scope":scope,"lane_verified":True}) as sp, \
                  patch.object(ps,"send",return_value=ack):
                 out=ps.undo("old","new",1,60,allow_active_reseed=opt_in)
             self.assertEqual(sp.call_args[0][3],expected)
@@ -154,7 +157,7 @@ class UndoTurns(unittest.TestCase):
              patch.object(ps,"spawn",return_value={"lane_instance":"i1","permission":"deny","permission_scope":"all","lane_verified":True}) as sp, \
              patch.object(ps,"send",side_effect=seed_send) as se:
             out=ps.undo("old","new",1,60)
-        sp.assert_called_once_with("sol","new","/tmp","deny",60,"all")
+        sp.assert_called_once_with("sol","new","/tmp","deny",60,"all",isolate_start=True)
         self.assertEqual(out["dropped_turns"],["t2"]); self.assertTrue(out["rebilled_as_input"])
         self.assertFalse(Path(se.call_args.args[2]).exists())
 
@@ -170,6 +173,37 @@ class UndoTurns(unittest.TestCase):
                 self.assertIs(exc.exception,error)
                 self.assertFalse(Path(se.call_args.args[2]).exists())
                 cl.assert_called_once_with('new','i1')
+
+    def test_sigterm_during_seed_reports_unconfirmed_cleanup_without_echo(self):
+        seed_path = None
+        stderr = io.StringIO()
+        prior = signal.getsignal(signal.SIGTERM)
+
+        def interrupt_seed(name, prompt, file, *args):
+            nonlocal seed_path
+            seed_path = Path(file)
+            signal.raise_signal(signal.SIGTERM)
+            self.fail('SIGTERM did not interrupt the seed')
+
+        def cleanup(*args):
+            signal.raise_signal(signal.SIGTERM)  # second signal must not interrupt cleanup
+            raise ps.CallError('private seed echo')
+
+        with patch.object(ps, 'call', return_value=STATE), patch.object(ps, 'verify_lane', return_value=INFO), \
+             patch.object(ps, 'spawn', return_value=dict(lane_instance='i1', permission='deny',
+                                                        permission_scope='all', lane_verified=True)), \
+             patch.object(ps, 'send', side_effect=interrupt_seed), \
+             patch.object(ps, 'close_spawned', side_effect=cleanup) as close, redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as exc:
+                ps.undo('old', 'new')
+        self.assertEqual(exc.exception.code, 143)
+        self.assertEqual(signal.getsignal(signal.SIGTERM), prior)
+        close.assert_called_once_with('new', 'i1')
+        self.assertFalse(seed_path.exists())
+        self.assertNotIn('private seed echo', stderr.getvalue())
+        details = json.loads(stderr.getvalue())
+        self.assertFalse(details['closed']['ok'])
+        self.assertIn('not confirmed', details['cleanup_error'])
 
     def test_seed_send_and_cleanup_errors_do_not_expose_details(self):
         with patch.object(ps,"call",return_value=STATE), patch.object(ps,"verify_lane",return_value=INFO), \

@@ -106,9 +106,11 @@ def last_json(text):
         return None
 
 
-def _call_json(*args, timeout, input_text=None):
+def _call_json(*args, timeout, input_text=None, isolate=False):
     # input_text goes to the child's stdin, never argv (permission token).
     extra = {} if input_text is None else {"input": input_text}
+    if isolate:
+        extra['start_new_session'] = True
     try:
         proc = subprocess.run(
             [sys.executable, str(ACP), *args],
@@ -146,8 +148,8 @@ def _call_json(*args, timeout, input_text=None):
     return result
 
 
-def call(*args, timeout=120, input_text=None):
-    result = _call_json(*args, timeout=timeout, input_text=input_text)
+def call(*args, timeout=120, input_text=None, isolate=False):
+    result = _call_json(*args, timeout=timeout, input_text=input_text, isolate=isolate)
     if not isinstance(result, dict):
         raise CallError(f"ACP {args[0]} returned no valid JSON response")
     return result
@@ -414,7 +416,7 @@ def close_spawned(name, instance):
     return compact(call("close", name, "--lane-instance", instance))
 
 
-def spawn(role, name, cwd, permission, timeout, permission_scope='all'):
+def spawn(role, name, cwd, permission, timeout, permission_scope='all', *, isolate_start=False):
     if not valid_lane_permission(role, permission, permission_scope):
         if role == "astra" and permission == "allow":
             message = "Astra review sessions cannot use --permission allow"
@@ -429,6 +431,7 @@ def spawn(role, name, cwd, permission, timeout, permission_scope='all'):
         "--role", role, "--model", preset["model"], "--thought-level", preset["thought"],
         "--permission", permission, "--permission-scope", permission_scope, "--timeout", str(timeout),
         timeout=timeout + PROCESS_GRACE,
+        isolate=isolate_start,
     )
     try:
         info = verify_lane(state, role)
@@ -436,11 +439,14 @@ def spawn(role, name, cwd, permission, timeout, permission_scope='all'):
         instance = state.get("daemon_instance")
         if instance:
             try:
-                close_spawned(name, instance)
+                closed = close_spawned(name, instance)
             except CallError as cleanup:
                 exc.details.update(cleanup_diagnostics(cleanup))
             else:
-                exc.details["closed"] = True
+                exc.details['closed'] = closed.get('adapter_cleanup_confirmed') is True
+                if not exc.details['closed']:
+                    exc.details.update(cleanup_error='spawn cleanup was not confirmed',
+                                       cleanup_error_class='adapter_error')
         raise
     return {"ok": True, "job": preset["job"], **info}
 
@@ -848,6 +854,13 @@ def offline_undo_snapshot(path):
         raise CallError('undo could not read a stable offline checkpoint', error_class='lane_blocked') from None
 
 
+def undo_cleanup_details(name, new_name, *, failed):
+    details = dict(undone_from=name, name=new_name, closed={'ok': not failed})
+    if failed:
+        details.update(cleanup_error='undo fork cleanup was not confirmed', cleanup_error_class='adapter_error')
+    return details
+
+
 def undo(name, new_name, drop=1, timeout=DEFAULT_WAIT, allow_active_reseed=False):
     """Fork `name` into `new_name` without its last `drop` completed turns.
 
@@ -892,54 +905,70 @@ def undo(name, new_name, drop=1, timeout=DEFAULT_WAIT, allow_active_reseed=False
     fork_permission = info["permission"] if allow_active_reseed else "deny"
     fork_scope = info["permission_scope"] if allow_active_reseed else "all"
     spawned = None
+    deferred = True
+    interruption = None
+    previous_handlers = {}
+
+    def interrupt(signum, _frame):
+        nonlocal interruption
+        if interruption is not None:
+            return
+        interruption = SystemExit(143) if signum == signal.SIGTERM else KeyboardInterrupt()
+        if not deferred:
+            raise interruption
+
     try:
-        spawned = spawn(info['role'], new_name, state['cwd'], fork_permission, timeout, fork_scope)
-        # Effective fork permission from the adapter audit, before seeding.
-        if (spawned.get("permission") != fork_permission
-                or spawned.get("permission_scope") != fork_scope
-                or spawned.get("lane_verified") is not True):
-            raise CallError("undo fork permission not verified before seed",
-                            error_class="lane_blocked", spawned=spawned)
-        # Owner-only, removed on success, failure or interruption. The
-        # subprocess receives the path, not potentially MiB of history in argv.
-        previous_term = signal.getsignal(signal.SIGTERM)
-        def interrupted_by_term(_signum, _frame):
-            raise SystemExit(143)
-        signal.signal(signal.SIGTERM, interrupted_by_term)
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            previous_handlers[signum] = signal.signal(signum, interrupt)
         try:
+            # Finish bounded startup so we can close our instance, not a
+            # same-named daemon owned by another invocation. Isolate the
+            # launcher so a process-group interrupt can't break the handoff.
+            spawned = spawn(info['role'], new_name, state['cwd'], fork_permission, timeout, fork_scope,
+                            isolate_start=True)
+            deferred = False
+            if interruption is not None:
+                raise interruption
+            if (spawned.get('permission') != fork_permission
+                    or spawned.get('permission_scope') != fork_scope
+                    or spawned.get('lane_verified') is not True):
+                raise CallError('undo fork permission not verified before seed', error_class='lane_blocked')
+            # Pass the seed by private file, not via argv.
             with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', prefix='pi-acp-seed-') as seed:
                 seed.write(undo_seed_prompt(kept, dropped))
                 seed.flush()
                 out = send(new_name, None, seed.name, True, timeout, info['role'], spawned['lane_instance'])
-        finally:
-            signal.signal(signal.SIGTERM, previous_term)
-        result = out.get('result') or {}
-        if (out.get('completed_successfully') is not True or result.get('stopReason') != 'end_turn'
-                or not isinstance(result.get('text'), str) or result['text'].strip() != 'UNDO-SEED-ACK'):
-            raise CallError('undo seed did not complete with UNDO-SEED-ACK', error_class='seed_failed')
-    except BaseException as exc:
-        if spawned is None:
-            raise  # nothing was seeded; spawn owns cleanup before handoff
-        # Do not expose seed output or downstream exception details: either
-        # can echo arbitrary transcript text, with or without secret labels.
-        try:
-            closed = close_spawned(new_name, spawned['lane_instance'])
-            cleanup_failed = closed.get('adapter_cleanup_confirmed') is not True
-        except BaseException:
-            cleanup_failed = True
-        details = dict(undone_from=name, name=new_name, closed={'ok': not cleanup_failed})
-        if cleanup_failed:
-            details.update(cleanup_error='undo fork cleanup was not confirmed',
-                           cleanup_error_class='adapter_error')
-        if isinstance(exc, KeyboardInterrupt):
-            if cleanup_failed:
-                print(json.dumps(details), file=sys.stderr)
-            raise
-        if not isinstance(exc, Exception):
-            raise
-        message = ('undo seed or fork verification failed; see private session records'
-                   if not cleanup_failed else 'undo seed failed and fork cleanup was not confirmed')
-        raise CallError(message, error_class='seed_failed', **details) from None
+            result = out.get('result') or {}
+            if (out.get('completed_successfully') is not True or result.get('stopReason') != 'end_turn'
+                    or not isinstance(result.get('text'), str) or result['text'].strip() != 'UNDO-SEED-ACK'):
+                raise CallError('undo seed did not complete with UNDO-SEED-ACK', error_class='seed_failed')
+        except BaseException as exc:
+            deferred = True  # repeated signals must not interrupt teardown
+            if spawned is None:
+                if interruption is not None:
+                    if isinstance(exc, CallError) and exc.details.get('cleanup_error'):
+                        print(json.dumps(undo_cleanup_details(name, new_name, failed=True)), file=sys.stderr)
+                    raise interruption from None
+                raise  # spawn owns cleanup before handoff
+            # Do not expose seed output or downstream exception details.
+            try:
+                closed = close_spawned(new_name, spawned['lane_instance'])
+                cleanup_failed = closed.get('adapter_cleanup_confirmed') is not True
+            except BaseException:
+                cleanup_failed = True
+            details = undo_cleanup_details(name, new_name, failed=cleanup_failed)
+            if interruption is not None or not isinstance(exc, Exception):
+                if cleanup_failed:
+                    print(json.dumps(details), file=sys.stderr)
+                if interruption is not None:
+                    raise interruption from None
+                raise
+            message = ('undo seed or fork verification failed; see private session records'
+                       if not cleanup_failed else 'undo seed failed and fork cleanup was not confirmed')
+            raise CallError(message, error_class='seed_failed', **details) from None
+    finally:
+        for signum, previous in previous_handlers.items():
+            signal.signal(signum, previous)
     return {"ok": True, "undone_from": name, "name": new_name,
             "dropped_turns": [u.get("turn_id") for u, _ in dropped],
             "kept_turns": len(kept), "rebilled_as_input": True,

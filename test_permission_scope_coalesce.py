@@ -1,5 +1,5 @@
 import io, json, sys, time, unittest
-from acp import ACPClient, COALESCE_MAX_BYTES, COALESCE_MAX_CHUNKS, REDACTION_MAX_FRAMES
+from acp import ACPClient, COALESCE_MAX_BYTES, COALESCE_MAX_CHUNKS, REDACTION_MAX_FRAMES, redact_diagnostic
 
 def client(permission='ask', scope='mutating'):
     out = io.StringIO()
@@ -109,6 +109,49 @@ class Coalesce(unittest.TestCase):
                 c.flush_events()
                 self.assertNotIn('fixture-token', out.getvalue())
                 self.assertIn('[redacted]', out.getvalue())
+
+    def test_pending_token_does_not_hide_header_from_delta_redaction(self):
+        chunks = ['report token\n', 'Authorization: Basic fixture-token']
+        baseline = ''.join(map(redact_diagnostic, chunks))
+        self.assertNotIn('fixture-token', baseline)
+        for kind in ('message', 'thought', 'user_message'):
+            for intervening in (False, True):
+                with self.subTest(kind=kind, intervening=intervening):
+                    c, out = client()
+                    c._emit(kind, dict(content=dict(type='text', text=chunks[0])))
+                    if intervening:
+                        c._emit('usage', dict(used=1))
+                    c._emit(kind, dict(content=dict(type='text', text=chunks[1])))
+                    c.flush_events()
+                    self.assertNotIn('fixture-token', out.getvalue())
+                    self.assertIn('[redacted]', out.getvalue())
+
+    def test_interleaved_streams_keep_independent_credential_continuations(self):
+        def delta(c, kind, text):
+            c._emit(kind, dict(content=dict(type='text', text=text)))
+
+        kinds = ('message', 'thought', 'user_message')
+        for index, kind in enumerate(kinds):
+            other = kinds[(index + 1) % len(kinds)]
+            with self.subTest(kind=kind, other=other):
+                c, out = client()
+                delta(c, kind, 'Authorization: ')
+                delta(c, other, 'unrelated checking')
+                delta(c, kind, '\n ')
+                delta(c, other, 'Password: ')
+                delta(c, kind, 'Basic ')
+                delta(c, other, 'fixture-password')
+                delta(c, kind, 'fixture-token')
+                c.flush_events()
+                delta(c, kind, 'token=')
+                c.flush_events()
+                delta(c, kind, 'safe next turn')
+                c.flush_events()
+                rows = [json.loads(line) for line in out.getvalue().splitlines()]
+                self.assertEqual(rows[1]['data']['content']['text'], 'unrelated checking')
+                self.assertNotIn('fixture-token', out.getvalue())
+                self.assertNotIn('fixture-password', out.getvalue())
+                self.assertEqual(rows[-1]['data']['content']['text'], 'safe next turn')
 
     def test_credential_value_across_intervening_events_is_redacted(self):
         for kind in ('message', 'thought', 'user_message'):

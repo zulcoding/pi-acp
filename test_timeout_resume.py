@@ -123,17 +123,19 @@ class RequestTests(unittest.TestCase):
 
 class TimeoutSessionTests(unittest.TestCase):
     def test_structured_rate_and_upstream_socket_errors_during_cancel_grace_keep_class(self):
-        for code, expected in ((429, 'rate_limit_429'), (503, 'upstream_503')):
-            with self.subTest(code=code):
+        cases = ((429, 429, 'rate_limit_429'), (503, 503, 'upstream_503'),
+                 (-32603, 429, 'rate_limit_429'), (-32000, 503, 'upstream_503'))
+        for index, (code, status, expected) in enumerate(cases):
+            with self.subTest(code=code, http_status=status):
                 source = fixtures.FAKE.replace("'long', 'ignore-cancel', 'drift-on-cancel'",
                                               "'long', 'ignore-cancel', 'grace-structured', 'drift-on-cancel'")
                 source = source.replace("        if pending is not None and prompt == 'exit-on-cancel':", f"""        if pending is not None and prompt == 'grace-structured':
-            send(id=pending, error=dict(code={code}, message='service busy; socket hang up'))
+            send(id=pending, error=dict(code={code}, message='HTTP {status}: provider rejected; socket hang up'))
             pending = None
         elif pending is not None and prompt == 'exit-on-cancel':""")
                 source = source.replace("ignore_cancel = prompt == 'ignore-cancel'",
                                         "ignore_cancel = prompt in ('ignore-cancel', 'grace-structured')")
-                if code == 503:
+                if index:
                     self.cleanup_session()
                     self.setUp()
                 (self.root / 'fake.py').write_text(source)
@@ -147,6 +149,7 @@ class TimeoutSessionTests(unittest.TestCase):
                 row = out['result']
                 self.assertEqual((row['error_class'], row['terminal_proof']), (expected, 'prompt_response'))
                 self.assertEqual(out['resume_count'], 0)
+                self.assertFalse(out['completed_successfully'])
                 self.assertEqual((self.root / 'count').read_text(), '1')
                 self.call('close', 'task', check=False)
 
