@@ -178,6 +178,17 @@ class TestRedact(unittest.TestCase):
                 for line in buf.getvalue().splitlines()]
         self.assertEqual(''.join(t for k, t in rows if k == 'message'), 'pre-flight')
         self.assertEqual(''.join(t for k, t in rows if k == 'thought'), 'checking')
+        # Oversized uncertain suffix: carry stays bounded, frames bounded,
+        # and key material after an over-limit label never persists.
+        buf.truncate(0); buf.seek(0)
+        c._emit('message', delta('note -----BEGIN ' + 'A' * 100000))
+        self.assertLessEqual(len(c._pem_state['message']['tail']), 64)
+        c._emit('message', delta(' PRIVATE KEY-----\nMARKERKEYTEN\n-----END PRIVATE KEY-----\ndone'))
+        c.flush_events()
+        out = buf.getvalue()
+        self.assertNotIn('MARKERKEYTEN', out)
+        for line in out.splitlines():
+            self.assertLess(len(line), 9000)
 class TestCiWorkflowHardening(unittest.TestCase):
     def test_actions_pinned_permissions_readonly_doctor_unmasked(self):
         workflow = (Path(__file__).resolve().parent / '.github' / 'workflows' / 'ci.yml').read_text(encoding='utf-8')

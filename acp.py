@@ -182,10 +182,14 @@ _PEM_COMPLETE = re.compile(
 # A delta can end mid-delimiter; hold that bounded suffix for the next delta.
 _PEM_PARTIAL_BEGIN = re.compile(
     r'(?<!-)(?:-{1,5}|-----B(?:E(?:G(?:I(?:N(?: [A-Z0-9 ]{0,24})?)?)?)?)?'
-    r'|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-{0,4})\Z')
+    r'|-----BEGIN [A-Z0-9 ]{0,24}PRIVATE KEY-{0,4})\Z')
 _PEM_PARTIAL_END = re.compile(
     r'(?<!-)(?:-{1,5}|-----E(?:N(?:D(?: [A-Z0-9 ]{0,24})?)?)?'
-    r'|-----END [A-Z0-9 ]*PRIVATE KEY-{0,4})\Z')
+    r'|-----END [A-Z0-9 ]{0,24}PRIVATE KEY-{0,4})\Z')
+# Over-limit label still streaming in: too long to hold as carry, so
+# suppress conservatively instead of retaining or emitting uncertain text.
+_PEM_OVERLIMIT_BEGIN = re.compile(r'-----BEGIN [A-Z0-9 ]{25,}\Z')
+_PEM_OVERLIMIT_END = re.compile(r'-----END [A-Z0-9 ]{25,}\Z')
 # Segment floors stay low: valid signed JWTs can carry tiny claim sets
 # (payload "{}" is "e30"), so only exclude dotted noise like "eyJ1.2.3".
 # Header prefixes cover '{"', '{ "' and '{\n"' JSON spellings.
@@ -608,9 +612,12 @@ class ACPClient:
         if state['open']:
             end = _PEM_END.search(text)
             if end is None:
-                partial = _PEM_PARTIAL_END.search(text)
-                if partial:
-                    state['tail'] = partial[0]
+                if _PEM_OVERLIMIT_END.search(text):
+                    state['tail'] = '-----END '  # bounded synthetic carry
+                else:
+                    partial = _PEM_PARTIAL_END.search(text)
+                    if partial:
+                        state['tail'] = partial[0]
                 return ''  # BEGIN delta already emitted the [redacted] marker
             state['open'] = False
             text = _REDACTED + text[end.end():]
@@ -627,6 +634,10 @@ class ACPClient:
             if partial:
                 state['tail'] = partial[0]
             return text[:begin.start()] + _REDACTED
+        overlimit = _PEM_OVERLIMIT_BEGIN.search(text)
+        if overlimit is not None:
+            state['open'] = True
+            return text[:overlimit.start()] + _REDACTED
         partial = _PEM_PARTIAL_BEGIN.search(text)
         if partial:
             state['tail'] = partial[0]
