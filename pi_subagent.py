@@ -808,14 +808,22 @@ def undo_seed_prompt(kept, dropped):
 
 
 def read_undo_rows(path):
-    # One read = one snapshot. Never silently skip malformed history.
-    transcript = path / 'transcript.jsonl'
-    if not transcript.is_file():
-        return []
     try:
-        return [json.loads(line) for line in transcript.read_bytes().decode('utf-8').split('\n') if line.strip()]
-    except (UnicodeError, ValueError):
-        raise CallError('undo transcript has a malformed record; refusing', error_class='lane_blocked') from None
+        validate_session(path)
+        stream = private_file(path / 'transcript.jsonl', 'r')
+    except (OSError, ValueError):
+        raise CallError('undo requires a private, owner-only regular transcript', error_class='lane_blocked') from None
+    try:
+        with stream:
+            rows = []
+            for line in stream:
+                if not line.endswith('\n'):
+                    raise ValueError('unterminated record')
+                if line.strip():
+                    rows.append(json.loads(line))
+            return rows
+    except (OSError, ValueError):
+        raise CallError('undo could not read a complete, valid transcript', error_class='lane_blocked') from None
 
 
 def offline_undo_snapshot(path):
@@ -875,8 +883,9 @@ def undo(name, new_name, drop=1, timeout=DEFAULT_WAIT, allow_active_reseed=False
     except (ValueError, TypeError) as exc:
         message = str(exc) if isinstance(exc, ValueError) else 'invalid record fields'
         raise CallError(f'undo transcript invalid: {message}', error_class='lane_blocked', name=name) from None
+    completed = state.get('turns_completed')
     if (not report['history_consistent'] or report['pending'] > 1
-            or report['completed'] != state.get('turns_completed')):
+            or type(completed) is not int or report['completed'] != completed):
         raise CallError('undo transcript does not reconcile with source state; refusing',
                         error_class='lane_blocked', name=name)
     fork_permission = info["permission"] if allow_active_reseed else "deny"

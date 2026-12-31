@@ -277,7 +277,9 @@ session (same role/cwd) is seeded with the kept transcript minus the last
 `--turns` completed turns. Kept history is rebilled as input and the
 source session is left untouched. A clean continuation chain counts as one
 completed turn. Undo can read a stable saved checkpoint and transcript
-if the provider rejected a message and the source daemon has exited.
+if the provider rejected a message and the source daemon has exited. It
+requires a regular transcript owned by the current user with mode `0600`,
+and refuses to seed if the snapshot does not reconcile with source state.
 
 By default the fork is spawned with permission `deny` (permission-denied
 reseed): mediated tool requests are refused whatever the source
@@ -329,7 +331,10 @@ than argv; failed-seed diagnostics omit transcript and result text.
   restrict filesystem access.
 - **Context cap.** Lane sessions cap context at 272k tokens (with headroom):
   a send that would cross the cap returns `context_blocked` instead of
-  silently compacting or truncating. Start a fresh session instead.
+  silently compacting or truncating. Queued prompts and native steering
+  share the same live occupancy check. Each dispatch attempt reserves its
+  sample even if the adapter does not confirm it; another dispatch requires
+  a newer sample. Start a fresh session if occupancy is unavailable or full.
 - **Secret hygiene.** Adapter params are untrusted: secret-like keys and
   credential-bearing headers are redacted before anything is written to
   event logs or diagnostics; adapter stderr is discarded rather than

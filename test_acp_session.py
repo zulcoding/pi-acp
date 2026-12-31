@@ -105,6 +105,8 @@ for line in sys.stdin:
         elif prompt == 'provider-rejection':
             send(id=pending, error=dict(code=-32603, message='provider rejected message'))
             pending = None
+        elif prompt == 'steer-running':
+            update('usage_update', used=1000, size=272000)
         elif (prompt not in ('long', 'ignore-cancel', 'drift-on-cancel', 'socket-on-cancel',
                              'invalid-on-cancel', 'exit-on-cancel') and not prompt.startswith('late-stop:')):
             if os.environ.get('TEST_PI') and prompt != 'no-usage':
@@ -138,7 +140,17 @@ for line in sys.stdin:
             Thread(target=reply_later, args=(rid,), daemon=True).start()
             update('plan', entries=[])
             continue
-        result = dict(outcome='failed')
+        if pending is not None and prompt == 'steer-running':
+            steer_prompt = p['prompt'][0]['text']
+            with (Path(os.environ['TEST_CWD']) / 'steering').open('a') as log:
+                print(steer_prompt, file=log)
+            if steer_prompt == 'inject-refresh':
+                update('usage_update', used=1000, size=272000)  # same value, new live sample
+            if steer_prompt == 'inject-finish':
+                finish(choice='steered')  # no usage update between steering and next turn
+            result = dict(outcome='injected' if steer_prompt.startswith('inject') else 'failed')
+        else:
+            result = dict(outcome='failed')
     elif method == 'session/cancel':
         if pending is not None and prompt == 'exit-on-cancel':
             sys.exit(0)
@@ -635,6 +647,51 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 1)
         self.assertIn('did not confirm native steering', err)
         self.assertEqual(self.call('wait', 'task', '--turn', queued)['text'], '2:next')
+
+    def start_steerable_lane(self):
+        self.start_sol()
+        active = self.send('steer-running')['turn_id']
+        self.until(lambda: any(e['type'] == 'usage' and e['data']['used'] == 1000 for e in self.rows('events.jsonl')))
+        return active
+
+    def test_native_steering_cannot_reuse_sample_reserved_by_prompt(self):
+        self.start_sol()
+        self.send('long')
+        self.until(lambda: any(e['type'] == 'tool_call' for e in self.rows('events.jsonl')))
+        result = self.call('steer', 'task', '--mode', 'native', '--prompt', 'inject', check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(json.loads(result.stderr)['error_class'], 'context_blocked')
+
+    def test_native_steering_requires_a_new_occupancy_sample_for_each_dispatch(self):
+        self.start_steerable_lane()
+        for prompt in ('inject-refresh', 'inject'):
+            out = self.call('steer', 'task', '--mode', 'native', '--prompt', prompt)
+            self.assertEqual(out['outcome'], 'injected')
+        result = self.call('steer', 'task', '--mode', 'native', '--prompt', 'inject-again', check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(json.loads(result.stderr)['error_class'], 'context_blocked')
+        self.assertEqual((self.root / 'steering').read_text().splitlines(), ['inject-refresh', 'inject'])
+
+    def test_unconfirmed_native_steering_does_not_release_occupancy_sample(self):
+        self.start_steerable_lane()
+        first = self.call('steer', 'task', '--mode', 'native', '--prompt', 'unconfirmed', check=False)
+        self.assertEqual(first.returncode, 1)
+        self.assertIn('did not confirm native steering', first.stderr)
+        second = self.call('steer', 'task', '--mode', 'native', '--prompt', 'inject', check=False)
+        self.assertEqual(second.returncode, 1)
+        self.assertEqual(json.loads(second.stderr)['error_class'], 'context_blocked')
+        self.assertEqual((self.root / 'steering').read_text().splitlines(), ['unconfirmed'])
+
+    def test_queued_prompt_cannot_reuse_sample_reserved_by_native_steering(self):
+        active = self.start_steerable_lane()
+        queued = self.send('queued')['turn_id']
+        out = self.call('steer', 'task', '--mode', 'native', '--prompt', 'inject-finish')
+        self.assertEqual(out['outcome'], 'injected')
+        self.assertEqual(self.call('wait', 'task', '--turn', active)['text'], '1:steered')
+        result = self.call('wait', 'task', '--turn', queued, check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(json.loads(result.stdout)['stopReason'], 'context_blocked')
+        self.assertEqual((self.root / 'count').read_text(), '1')
 
     def test_cancel_running_and_skip_queue(self):
         self.start()

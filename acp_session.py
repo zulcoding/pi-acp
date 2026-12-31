@@ -66,6 +66,7 @@ def validate_private(path, kind, *modes):
     if not kind(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) not in modes:
         expected = ' or '.join(f'{mode:o}' for mode in modes)
         raise ValueError(f'untrusted session path: {path} (expected owner-only mode {expected})')
+    return info
 
 
 def validate_private_dir(path):
@@ -79,14 +80,23 @@ def validate_session(path):
 
 
 def private_file(path, mode):
-    flags = os.O_RDWR if mode == 'a+' else os.O_WRONLY
-    fd = os.open(path, flags | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    if mode == 'r':
+        # Refuse special files before opening, then validate the actual fd.
+        before = validate_private(path, stat.S_ISREG, 0o600)
+        flags = os.O_RDONLY
+    else:
+        flags = (os.O_RDWR if mode == 'a+' else os.O_WRONLY) | os.O_CREAT | os.O_APPEND
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
             raise ValueError('session file must be a regular file owned by the current user')
-        os.fchmod(fd, 0o600)
-        return os.fdopen(fd, mode, encoding='utf-8')
+        if mode == 'r':
+            if stat.S_IMODE(info.st_mode) != 0o600 or not os.path.samestat(before, info):
+                raise ValueError('session file is not private or changed during open')
+        else:
+            os.fchmod(fd, 0o600)
+        return os.fdopen(fd, mode, encoding='utf-8', newline='\n' if mode == 'r' else None)
     except BaseException:
         os.close(fd)
         raise
@@ -451,7 +461,10 @@ class Session:
             return f'context headroom exhausted ({usage["used"]} used, {cap} cap); shorten the prompt or start a fresh session'
         return None
 
-    def check_dispatch(self, prompt, config, usage):
+    def reserve_dispatch(self, prompt, config, usage):
+        # ACP calls this under its lock for both prompt and native steering,
+        # immediately before writing. Never reuse a sample after a write
+        # attempt: a missing or negative reply does not prove occupancy.
         lane = self.lane_status(config)
         if lane and not lane['verified']:
             raise PromptBlocked('lane_blocked', 'Pi lane verification failed at dispatch')
@@ -460,6 +473,7 @@ class Session:
             error = self.context_error(prompt, usage)
             if error:
                 raise PromptBlocked('context_blocked', error)
+            self.usage_floor = usage['seq']
         return usage
 
     def record(self, obj):
@@ -557,10 +571,7 @@ class Session:
 
                 def check(config, usage):
                     nonlocal usage_before
-                    sample = self.check_dispatch(prompt, config, usage)
-                    usage_before = usage
-                    if self.context_capped():
-                        self.usage_floor = sample['seq']
+                    usage_before = self.reserve_dispatch(prompt, config, usage)
 
                 self.cv.release()
                 try:
@@ -749,7 +760,7 @@ class Session:
                     self.cv.release()
                     try:
                         res = self.client.steer_native(prompt, NATIVE_STEER_TIMEOUT, scope=self.turn_scope(target_turn),
-                            dispatch_check=lambda config, usage: self.check_dispatch(prompt, config, usage))
+                            dispatch_check=lambda config, usage: self.reserve_dispatch(prompt, config, usage))
                     except PromptBlocked as exc:
                         res, steer_error = None, ControlRejected(str(exc), classify_error(exc))
                     except TimeoutError:
