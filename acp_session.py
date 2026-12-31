@@ -21,27 +21,16 @@ import time
 import uuid
 
 from acp import ACPClient, AdapterRPCError, PromptBlocked, SAME_SESSION_PROOFS, load_registry, redact_diagnostic
+from lane_policy import (CONTEXT_HEADROOM, MAX_TOKENS, PI_ROLES, SEND_WAIT_GRACE,
+                         config_thought, continuation_prompt, valid_lane_permission)
 
 SCHEMA_VERSION = 1
 SILENCE_WARN = 120
 SILENCE_HANG = 600
 _LIVE_LIFECYCLES = ('starting', 'ready', 'idle', 'busy', 'closing')
-MAX_TOKENS = 272000
-CONTEXT_HEADROOM = 16_384
 CONTEXT_SAMPLE_WAIT = 3.0
-SEND_WAIT_TIMEOUT = 1800
-SEND_WAIT_GRACE = 120
 NATIVE_STEER_TIMEOUT = 30
 _CONFIG_UNREAD = object()
-# Verified subagent lanes. Model IDs are provider-specific in Pi
-# (usually "provider/model"); override per deployment, e.g.
-# PI_ACP_SOL_MODEL=myprovider/gpt-6.2-sol PI_ACP_ASTRA_THOUGHT=max.
-PI_ROLES = {
-    'sol': (os.environ.get('PI_ACP_SOL_MODEL', 'gpt-6.2-sol'),
-            os.environ.get('PI_ACP_SOL_THOUGHT', 'high')),
-    'astra': (os.environ.get('PI_ACP_ASTRA_MODEL', 'gpt-6.3-astra'),
-              os.environ.get('PI_ACP_ASTRA_THOUGHT', 'high')),
-}
 MAX_LINE = 14_000_000  # JSON may escape each Unicode character as a surrogate pair
 
 
@@ -77,6 +66,7 @@ def validate_private(path, kind, *modes):
     if not kind(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) not in modes:
         expected = ' or '.join(f'{mode:o}' for mode in modes)
         raise ValueError(f'untrusted session path: {path} (expected owner-only mode {expected})')
+    return info
 
 
 def validate_private_dir(path):
@@ -90,14 +80,23 @@ def validate_session(path):
 
 
 def private_file(path, mode):
-    flags = os.O_RDWR if mode == 'a+' else os.O_WRONLY
-    fd = os.open(path, flags | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    if mode == 'r':
+        # Refuse special files before opening, then validate the actual fd.
+        before = validate_private(path, stat.S_ISREG, 0o600)
+        flags = os.O_RDONLY
+    else:
+        flags = (os.O_RDWR if mode == 'a+' else os.O_WRONLY) | os.O_CREAT | os.O_APPEND
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
             raise ValueError('session file must be a regular file owned by the current user')
-        os.fchmod(fd, 0o600)
-        return os.fdopen(fd, mode, encoding='utf-8')
+        if mode == 'r':
+            if stat.S_IMODE(info.st_mode) != 0o600 or not os.path.samestat(before, info):
+                raise ValueError('session file is not private or changed during open')
+        else:
+            os.fchmod(fd, 0o600)
+        return os.fdopen(fd, mode, encoding='utf-8', newline='\n' if mode == 'r' else None)
     except BaseException:
         os.close(fd)
         raise
@@ -230,6 +229,18 @@ def read_state(path):
     return json.loads((path / 'state.json').read_text(encoding='utf-8'))
 
 
+def provider_rejection(text):
+    if re.search(r'(?<![\w./-])429(?![\w/-]|\.\w)|rate[ _-]?limit|too[ _-]?many[ _-]?requests', text, re.I):
+        return 'rate_limit_429'
+    if re.search(r'(?<![\w./-])503(?![\w/-]|\.\w)|service[ _-]?unavailable', text, re.I):
+        return 'upstream_503'
+    if re.search(r'(?<![\w./-])(?:401|403)(?![\w/-]|\.\w)|unauthori[sz]ed|forbidden', text, re.I):
+        return 'adapter_error'
+    if re.search(r'\bHTTP(?:/\d(?:\.\d)?)?\s*\d{3}\b|\b\d{3}\s+(?:Bad Request|Payment Required|Unprocessable Entity|Client Error)\b', text, re.I):
+        return 'adapter_error'
+    return None
+
+
 def classify_error(error=None, stop=None):
     if stop in ('context_blocked', 'lane_blocked'):
         return stop
@@ -239,10 +250,22 @@ def classify_error(error=None, stop=None):
         return error.error_class
     if isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
         return 'timeout'
-    if isinstance(error, AdapterRPCError) and error.structured and re.search(
-            r'(?<![\w./\\-])(?:und_err_socket|other side closed|econnreset|socket hang up|connection reset)(?![\w/\\-])',
-            error.adapter_message, re.I):
-        return 'socket_error'  # structured RPC error only, not path fragments
+    if isinstance(error, AdapterRPCError) and error.structured:
+        code = error.code
+        if str(code) == '429':
+            return 'rate_limit_429'
+        if str(code) == '503':
+            return 'upstream_503'
+        # Adapters can wrap HTTP failures in a generic negative JSON-RPC
+        # code. Explicit provider rejection still takes priority over socket wording.
+        rejection = provider_rejection(error.adapter_message)
+        if rejection:
+            return rejection
+        if code >= 0:
+            return 'adapter_error'
+        if re.search(r'(?<![\w./\\-])(?:und_err_socket|other side closed|econnreset|socket hang up|connection reset)(?![\w/\\-])',
+                     error.adapter_message, re.I):
+            return 'socket_error'
     # Local exceptions can contain arbitrary paths or user arguments, not provider status.
     if isinstance(error, (OSError, ValueError, TypeError)):
         return 'adapter_error'
@@ -250,10 +273,9 @@ def classify_error(error=None, stop=None):
     text = str(error or '').lower()
     if str(code) in ('429', '503'):
         return 'rate_limit_429' if str(code) == '429' else 'upstream_503'
-    if re.search(r'(?<![\w./-])429(?![\w/-]|\.\w)|rate[ _-]?limit|too[ _-]?many[ _-]?requests', text):
-        return 'rate_limit_429'
-    if re.search(r'(?<![\w./-])503(?![\w/-]|\.\w)|service[ _-]?unavailable', text):
-        return 'upstream_503'
+    rejection = provider_rejection(text)
+    if rejection:
+        return rejection
     if re.search(r'timed?\s*out|time[ _-]?out|deadline exceeded', text):
         return 'timeout'
     if re.search(r'context[ _-]blocked|context headroom|no fresh context', text):
@@ -406,6 +428,7 @@ class Session:
         self.queue = deque()
         self.current = self.turn_clock = None
         self.cancel_requested_turn = None
+        self.continuable_turn = self.continuable_prompt = None
         self.cancelled = threading.Event()
         self.closing = False
         self.worker = threading.Thread(target=self.work, daemon=True)
@@ -423,21 +446,20 @@ class Session:
         model, thought = PI_ROLES[role]
         audit = self.state.get('model_audit') or {}
         if config is _CONFIG_UNREAD:
-            config = self.client.config_snapshot()
-        thought_id = audit.get('thought_option_id') or 'thought_level'
-        effective_model = audit.get('effective') if config is None else config.get('model')
-        effective_thought = audit.get('thought_level_effective') if config is None else config.get(thought_id)
+            # Read the live config and its alias registry under the same lock.
+            with self.client.lock:
+                return self.lane_status(self.client.live_config)
+        effective_model = config.get('model') if isinstance(config, dict) else None
+        effective_thought = config_thought(config, audit)
         verified = (self.state.get('agent') == 'pi' and self.state.get('model_requested') == model
                     and self.state.get('thought_level_requested') == thought
                     and self.state.get('model_effective') == model and audit.get('effective') == model
                     and self.state.get('model_verified') is True and audit.get('model_verified') is True
                     and audit.get('thought_level_effective') == thought and audit.get('thought_level_verified') is True
                     and effective_model == model and effective_thought == thought
-                    and self.state.get('permission') in ('deny', 'ask', 'allow')
-                    and self.client.permission == self.state['permission']
-                    and not (role == 'astra' and self.state['permission'] == 'allow')
-                    and not (role == 'astra' and self.state['permission'] == 'ask'
-                             and (self.state.get('permission_scope') or 'all') == 'mutating'))
+                    and valid_lane_permission(role, self.state.get('permission'),
+                                              self.state.get('permission_scope', 'all'))
+                    and self.client.permission == self.state['permission'])
         return dict(role=role, model=effective_model, thought=effective_thought, verified=verified,
                     instance=self.state.get('daemon_instance'))
 
@@ -463,7 +485,10 @@ class Session:
             return f'context headroom exhausted ({usage["used"]} used, {cap} cap); shorten the prompt or start a fresh session'
         return None
 
-    def check_dispatch(self, prompt, config, usage):
+    def reserve_dispatch(self, prompt, config, usage):
+        # ACP calls this under its lock for both prompt and native steering,
+        # immediately before writing. Never reuse a sample after a write
+        # attempt: a missing or negative reply does not prove occupancy.
         lane = self.lane_status(config)
         if lane and not lane['verified']:
             raise PromptBlocked('lane_blocked', 'Pi lane verification failed at dispatch')
@@ -472,6 +497,7 @@ class Session:
             error = self.context_error(prompt, usage)
             if error:
                 raise PromptBlocked('context_blocked', error)
+            self.usage_floor = usage['seq']
         return usage
 
     def record(self, obj):
@@ -492,7 +518,7 @@ class Session:
                    _activity_clock=activity if isinstance(activity, tuple) else None)
         # Advertise code running in this daemon, never in a resumable checkpoint.
         if live:
-            out['daemon_capabilities'] = dict(cancel_intent_tracking_runtime=True)
+            out['daemon_capabilities'] = dict(cancel_intent_tracking_runtime=True, linked_continuations=True)
         else:
             out.pop('daemon_capabilities', None)
         return out
@@ -526,6 +552,7 @@ class Session:
             self.state.update(last_error=error, error_class=error_class)
         else:
             self.state['last_error'] = self.state['terminal_error']['message']
+        return row
 
     def work(self):
         try:
@@ -568,10 +595,7 @@ class Session:
 
                 def check(config, usage):
                     nonlocal usage_before
-                    sample = self.check_dispatch(prompt, config, usage)
-                    usage_before = usage
-                    if self.context_capped():
-                        self.usage_floor = sample['seq']
+                    usage_before = self.reserve_dispatch(prompt, config, usage)
 
                 self.cv.release()
                 try:
@@ -610,7 +634,10 @@ class Session:
                                  input_tokens=None, output_tokens=None,
                                  cache_read_tokens=None, cache_write_tokens=None, billed_cost=None,
                                  note='ACP usage_update = context occupancy tokens; in/out/cache split not exposed by pi-acp adapter')
-                self.finish(turn_id, stop, text, error, usage=usage, error_class=error_class, terminal_proof=proof)
+                terminal = self.finish(turn_id, stop, text, error, usage=usage, error_class=error_class,
+                                       terminal_proof=proof)
+                self.continuable_prompt = continuation_prompt(terminal)
+                self.continuable_turn = turn_id if self.continuable_prompt else None
                 self.current = self.turn_clock = None
                 if stop == 'error' and not self.closing:
                     if error_class in ('timeout', 'socket_error') and proof in SAME_SESSION_PROOFS:
@@ -631,6 +658,8 @@ class Session:
                 self.save()
 
     def skip_queue(self, stop):
+        if self.queue:
+            self.continuable_turn = self.continuable_prompt = None
         while self.queue:
             self.finish(self.queue.popleft()[0], stop)
 
@@ -740,6 +769,10 @@ class Session:
                 mode = req.get('mode') or 'queue'
                 if mode not in ('queue', 'native', 'interrupt_restart'):
                     raise ValueError('mode must be queue, native, or interrupt_restart')
+                parent = req.get('continuation_of')
+                if parent is not None and (mode != 'queue' or self.current or self.queue or not parent
+                        or parent != self.continuable_turn or prompt != self.continuable_prompt):
+                    raise ControlRejected('continuation requires the immediately preceding resumable turn')
                 if mode == 'native':
                     if (not self.current or self.cancelled.is_set() or self.steering_inflight
                             or ('target_turn_id' in req and req['target_turn_id'] != self.current)):
@@ -751,7 +784,7 @@ class Session:
                     self.cv.release()
                     try:
                         res = self.client.steer_native(prompt, NATIVE_STEER_TIMEOUT, scope=self.turn_scope(target_turn),
-                            dispatch_check=lambda config, usage: self.check_dispatch(prompt, config, usage))
+                            dispatch_check=lambda config, usage: self.reserve_dispatch(prompt, config, usage))
                     except PromptBlocked as exc:
                         res, steer_error = None, ControlRejected(str(exc), classify_error(exc))
                     except TimeoutError:
@@ -785,7 +818,7 @@ class Session:
                     timeout = positive(req.get('timeout') or self.state['timeout'])
                     with self.persist_action():
                         self.record(dict(role='user', turn_id=turn_id, text=prompt,
-                                         generation=self.state.get('generation')))
+                                         generation=self.state.get('generation'), continuation_of=None))
                         self.audit('steer_interrupt_restart', actor, queued_turn_id=turn_id,
                                    prompt_chars=len(prompt),
                                    prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest())
@@ -802,7 +835,8 @@ class Session:
                 turn_id = uuid.uuid4().hex
                 with self.persist_action():
                     self.record(dict(role='user', turn_id=turn_id, text=prompt,
-                                     generation=self.state.get('generation')))
+                                     generation=self.state.get('generation'), continuation_of=parent))
+                    self.continuable_turn = self.continuable_prompt = None
                     self.audit('steer' if self.current else 'send', actor,
                                queued_turn_id=turn_id, prompt_chars=len(prompt),
                                prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest())
@@ -815,7 +849,7 @@ class Session:
                 if expected is not None and expected != self.state.get('daemon_instance'):
                     raise ControlRejected('refusing to close a different daemon instance', 'lane_blocked')
                 target = req.get('turn_id') if action == 'cancel' else None
-                if target is not None and target != self.current:
+                if target is not None and (not isinstance(target, str) or not target.strip() or target != self.current):
                     raise ControlRejected('cancel target is not the running turn')
                 if action == 'close':
                     self.closing = True
@@ -1245,14 +1279,15 @@ def start_options(a):
     thought = getattr(a, 'thought_level', None)
     if role is not None and (a.agent != 'pi' or PI_ROLES.get(role) != (model, thought)):
         raise ControlRejected('Pi role requires its exact model and thought level', 'lane_blocked')
-    if role == 'astra' and a.permission == 'allow':
-        raise ControlRejected('Astra review sessions cannot use permission allow', 'lane_blocked')
-    if role == 'astra' and a.permission == 'ask' and getattr(a, 'permission_scope', 'all') == 'mutating':
-        raise ControlRejected('Astra review sessions cannot auto-approve read-only tools', 'lane_blocked')
+    scope = getattr(a, 'permission_scope', 'all')
+    if not valid_lane_permission(role, a.permission, scope):
+        message = ('Astra review sessions cannot use permission allow' if a.permission == 'allow'
+                   else 'Astra review sessions cannot auto-approve read-only tools')
+        raise ControlRejected(message, 'lane_blocked')
     return dict(env=env, state=dict(name=a.name, agent=a.agent, cwd=str(cwd), role=role,
                                    model_requested=None if model == 'none' else model,
                                    model_effective=None, permission=a.permission, timeout=a.timeout,
-                                   permission_scope=getattr(a, 'permission_scope', 'all'),
+                                   permission_scope=scope,
                                    thought_level_requested=thought))
 
 
@@ -1313,6 +1348,7 @@ def main():
                       help='prompt timeout; omitted inherits the session timeout; '
                            '--wait waits effective timeout + 120s cancel grace')
     send.add_argument('--lane-instance', help=argparse.SUPPRESS)
+    send.add_argument('--continuation-of', help=argparse.SUPPRESS)
     for cmd in ('status', 'events', 'cancel', 'close', 'resume', 'wait'):
         child = sub.add_parser(cmd, aliases=['interrupt'] if cmd == 'cancel' else [])
         child.add_argument('name')
@@ -1431,8 +1467,10 @@ def dispatch(a):
                 raise ValueError('--mode native has no turn to wait for; drop --wait')
             prompt = a.file.read_text(encoding='utf-8') if a.file else a.prompt
             validate_prompt(prompt)
+            parent = getattr(a, 'continuation_of', None)
+            continuation = {} if parent is None else {'continuation_of': parent}
             result = control(path, action='send', prompt=prompt, timeout=a.timeout, actor=a.actor, mode=a.mode,
-                             lane_instance=a.lane_instance)
+                             lane_instance=a.lane_instance, **continuation)
             if a.wait:
                 cancellation = {key: result[key] for key in ('cancel_sent', 'cancel_send_error', 'cancel_send_error_class')
                                 if key in result}

@@ -12,9 +12,7 @@ class TestRedact(unittest.TestCase):
         self.assertEqual(out['used'], 10)
     def test_emit_redacts(self):
         buf = io.StringIO()
-        c = ACPClient.__new__(ACPClient)
-        import threading
-        c.event_lock = threading.Lock(); c.event_count = 0; c.counts = {}; c.agent = 't'; c.events_out = buf
+        c = ACPClient('t', {}, buf)
         c._emit('notification', {'params': {'access_token': 'sekret', 'ok': 1}})
         line = buf.getvalue()
         self.assertNotIn('sekret', line)
@@ -279,7 +277,7 @@ class TestSkillDocumentation(unittest.TestCase):
         self.skill = ' '.join(text.replace('`', '').lower().split())
 
     def test_continuation_requires_terminal_proof(self):
-        self.assertIn('terminal_proof of prompt_response or cancel_ack', self.skill)
+        self.assertIn('cancel_ack for timeout or prompt_response for a structured socket error', self.skill)
         self.assertIn(
             'neither uncertain nor transport_closed allows same-session continuation',
             self.skill,

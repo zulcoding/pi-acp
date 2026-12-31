@@ -1,4 +1,5 @@
 """Offline integration tests for the CLI, daemon and persistent ACP transport."""
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 import os
@@ -8,10 +9,12 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
 
+import acp
 import acp_session
 from acp_session import Session
 import pi_subagent
@@ -33,12 +36,22 @@ review_thought = 'high'
 def send(**msg):
     print(json.dumps(dict(jsonrpc='2.0', **msg)), flush=True)
 
-def update(kind, **data):
-    send(method='session/update', params=dict(sessionId=sid, update=dict(sessionUpdate=kind, **data)))
+def update(kind, *, session_id=sid, **data):
+    send(method='session/update', params=dict(sessionId=session_id, update=dict(sessionUpdate=kind, **data)))
 
 def config(model=None, thought=None):
     return [dict(id='model', currentValue=model or review_model),
-            dict(id='thought_level', currentValue=thought or review_thought)]
+            dict(id=os.environ.get('TEST_THOUGHT_ID', 'thought_level'), currentValue=thought or review_thought)]
+
+def announce_pre_response_alias():
+    variant = os.environ.get('TEST_PRE_RESPONSE_ALIAS')
+    if variant:
+        session_id = 'unrelated' if variant == 'unrelated' else sid
+        # In the agreeing variant the older snapshot has a different value;
+        # only its identity should survive the setup response and setter.
+        thought = 'low' if variant == 'agree' else 'high'
+        update('config_option_update', session_id=session_id, configOptions=config(thought=thought) + [
+            dict(id='thinking', category='thought_level', currentValue=thought)])
 
 def finish(stop='end_turn', choice=''):
     global pending
@@ -50,26 +63,75 @@ for line in sys.stdin:
     m = json.loads(line)
     method, rid, p = m.get('method'), m.get('id'), m.get('params', {})
     if method == 'initialize':
+        if os.environ.get('TEST_HOLD_STARTUP'):
+            import time
+            root = Path(os.environ['TEST_CWD'])
+            (root / 'startup-running').touch()
+            until = time.monotonic() + 5
+            while not (root / 'release-startup').exists() and time.monotonic() < until:
+                time.sleep(0.02)
         result = dict(protocolVersion=1, agentCapabilities=dict(loadSession=True, promptCapabilities={}),
                       agentInfo=dict(name='fake', version='1'), _meta=dict(steering=dict(supported=True)))
     elif method == 'session/new':
         result = dict(sessionId=sid, models=dict(currentModelId='base'))
         if os.environ.get('TEST_PI'):
+            result['models']['currentModelId'] = review_model
             result['configOptions'] = config()
             update('usage_update', used=0, size=272000)
+            announce_pre_response_alias()
     elif method == 'session/set_config_option':
         if p['configId'] == 'model':
             review_model = p['value']
         else:
             review_thought = p['value']
         result = dict(configOptions=config())
+        variant = os.environ.get('TEST_PRE_RESPONSE_ALIAS')
+        if variant in ('agree', 'conflict', 'unrelated'):
+            result['configOptions'].append(dict(id='thinking', currentValue='high' if variant == 'agree' else 'low'))
+        drift = os.environ.get('TEST_SETUP_DRIFT')
+        if drift and p['configId'] == 'model':
+            send(id=rid, result=result)
+            if drift == 'mode':
+                update('current_mode_update', currentModeId='low')
+            else:
+                update('config_option_update', configOptions=config(thought='low'))
+            from threading import Thread
+            import time
+            def recover():
+                release = Path(os.environ['TEST_CWD']) / 'recover-thought'
+                until = time.monotonic() + 10
+                while not release.exists() and time.monotonic() < until:
+                    time.sleep(0.02)
+                if release.exists():
+                    update('config_option_update', configOptions=config(thought='high'))
+            Thread(target=recover, daemon=True).start()
+            continue
+        wrong = os.environ.get('TEST_THOUGHT_WRONG_MODEL')
+        missing = os.environ.get('TEST_THOUGHT_OMITS_MODEL')
+        if p['configId'] == 'model' and (wrong or missing):
+            result['configOptions'][1]['currentValue'] = 'low'  # force the second setter
+        if p['configId'] == 'thought_level':
+            if wrong:
+                result['configOptions'][0]['currentValue'] = 'different-model'
+            if missing:
+                result['configOptions'].pop(0)
     elif method == 'session/load':
         assert p['sessionId'] == sid and p['mcpServers'] == []
         count = int((Path(p['cwd']) / 'count').read_text())
         result = dict(models=dict(currentModelId='base'))
         if os.environ.get('TEST_PI'):
+            result['models']['currentModelId'] = review_model
             result['configOptions'] = config()
             update('usage_update', used=1000, size=272000)
+            announce_pre_response_alias()
+            if os.environ.get('TEST_LOAD_CONFLICT'):
+                # One wire batch, with a normal load result that has no sessionId.
+                response = dict(jsonrpc='2.0', id=rid, result=result)
+                snapshot = dict(jsonrpc='2.0', method='session/update', params=dict(
+                    sessionId=sid, update=dict(sessionUpdate='config_option_update',
+                                               configOptions=config(model='different-model'))))
+                print(json.dumps(response) + '\\n' + json.dumps(snapshot), flush=True)
+                continue
     elif method == 'session/set_model':
         if p['modelId'] == 'bad':
             send(id=rid, error=dict(code=-32602, message='bad model'))
@@ -91,13 +153,37 @@ for line in sys.stdin:
                 options.append(dict(optionId='no', kind='reject_once'))
             send(id='perm', method='session/request_permission', params=dict(sessionId=sid, options=options))
             update('plan', entries=[])
-        elif prompt not in ('long', 'ignore-cancel', 'drift-on-cancel', 'socket-on-cancel',
-                           'invalid-on-cancel', 'exit-on-cancel'):
+        elif prompt == 'provider-rejection':
+            send(id=pending, error=dict(code=-32603, message='provider rejected message'))
+            pending = None
+        elif prompt == 'steer-running':
+            if os.environ.get('TEST_STEER_ALIAS_CONFLICT'):
+                update('config_option_update', configOptions=config() + [
+                    dict(id='thinking', category='thought_level', currentValue='low')])
+            update('usage_update', used=1000, size=272000)
+        elif (prompt not in ('long', 'ignore-cancel', 'drift-on-cancel', 'socket-on-cancel',
+                             'invalid-on-cancel', 'exit-on-cancel') and not prompt.startswith('late-stop:')):
             if os.environ.get('TEST_PI') and prompt != 'no-usage':
                 update('usage_update', used=272000 if prompt == 'fill-context' else 1000, size=272000)
             if prompt == 'drift':
                 update('config_option_update', configOptions=config(thought='low'))
-            finish('max_tokens' if prompt == 'max-tokens' else 'end_turn', choice=prompt)
+            if prompt == 'conflicting-config':
+                update('config_option_update', configOptions=config(), currentModelId='different-model')
+            if prompt == 'mode-drift':
+                if os.environ.get('TEST_THOUGHT_ID') == 'effort':
+                    update('config_option_update', configOptions=config())
+                update('current_mode_update', currentModeId='low')
+            if prompt.endswith('Then wait for the next instruction.'):
+                if os.environ.get('TEST_HOLD_SEED'):
+                    (Path(os.environ['TEST_CWD']) / 'seed-running').touch()
+                    continue
+                update('agent_message_chunk', content=dict(type='text', text='UNDO-SEED-ACK'))
+                send(id=pending, result=dict(stopReason='end_turn'))
+                pending = None
+            elif prompt == 'large-output':
+                finish(choice='x' * 150_000)
+            else:
+                finish('max_tokens' if prompt == 'max-tokens' else 'end_turn', choice=prompt)
         continue
     elif method == '_session/steering':
         if p['prompt'][0]['text'] == 'hold-steer':
@@ -112,12 +198,25 @@ for line in sys.stdin:
             Thread(target=reply_later, args=(rid,), daemon=True).start()
             update('plan', entries=[])
             continue
-        result = dict(outcome='failed')
+        if pending is not None and prompt == 'steer-running':
+            steer_prompt = p['prompt'][0]['text']
+            with (Path(os.environ['TEST_CWD']) / 'steering').open('a') as log:
+                print(steer_prompt, file=log)
+            if steer_prompt == 'inject-refresh':
+                update('usage_update', used=1000, size=272000)  # same value, new live sample
+            if steer_prompt == 'inject-finish':
+                finish(choice='steered')  # no usage update between steering and next turn
+            result = dict(outcome='injected' if steer_prompt.startswith('inject') else 'failed')
+        else:
+            result = dict(outcome='failed')
     elif method == 'session/cancel':
         if pending is not None and prompt == 'exit-on-cancel':
             sys.exit(0)
         if pending is not None and prompt == 'socket-on-cancel':
-            send(id=pending, error=dict(code=-32603, message='UND_ERR_SOCKET other side closed'))
+            status = os.environ.get('TEST_HTTP_REJECTION')
+            message = (f'HTTP {status} rejection: UND_ERR_SOCKET other side closed'
+                       if status else 'UND_ERR_SOCKET other side closed')
+            send(id=pending, error=dict(code=-32603, message=message))
             send(id=pending, result=dict(stopReason='cancelled'))  # stale reply for a finished request
             update('agent_message_chunk', content=dict(type='text', text='late message'))
             update('agent_thought_chunk', content=dict(type='text', text='late thought'))
@@ -126,6 +225,9 @@ for line in sys.stdin:
             pending = None
         elif pending is not None and prompt == 'invalid-on-cancel':
             send(id=pending, result={})
+        elif pending is not None and prompt.startswith('late-stop:'):
+            update('usage_update', used=1000, size=272000)
+            finish(prompt.split(':', 1)[1], choice='late')
         elif pending is not None and not ignore_cancel:
             if os.environ.get('TEST_PI'):
                 update('usage_update', used=1000, size=272000)
@@ -153,8 +255,10 @@ class SessionTests(unittest.TestCase):
         registry = self.root / 'agents.json'
         spec = dict(command=[sys.executable, str(script)])
         registry.write_text(json.dumps(dict(agents=dict(fake=spec, pi=dict(spec, env=dict(TEST_PI='1'))))))
-        self.env = dict(os.environ, ACP_SESSION_DIR=str(self.root / 'sessions'), ACP_AGENTS_JSON=str(registry),
-                        TEST_CWD=str(self.root))
+        self.env = {key: os.environ[key] for key in ('PATH', 'HOME') if key in os.environ}
+        self.env.update(ACP_SESSION_DIR=str(self.root / 'sessions'), ACP_AGENTS_JSON=str(registry),
+                        TEST_CWD=str(self.root), PI_ACP_SOL_MODEL='gpt-6.2-sol', PI_ACP_SOL_THOUGHT='high',
+                        PI_ACP_ASTRA_MODEL='gpt-6.3-astra', PI_ACP_ASTRA_THOUGHT='high')
         self.path = self.root / 'sessions' / 'task'
         self.addCleanup(self.cleanup_session)
 
@@ -320,11 +424,239 @@ class SessionTests(unittest.TestCase):
             self.assertNotIn(first_token, (self.path / file).read_text())
 
     def start_sol(self):
-        return self.call('start', 'pi', '--name', 'task', '--cwd', str(self.root),
-                         '--role', 'sol', '--model', 'gpt-6.2-sol', '--thought-level', 'high')
+        return self.call('start', 'pi', '--name', 'task', '--cwd', str(self.root), '--role', 'sol',
+                         '--model', self.env['PI_ACP_SOL_MODEL'], '--thought-level', self.env['PI_ACP_SOL_THOUGHT'])
+
+    def wrapper(self, *args):
+        return subprocess.run([sys.executable, pi_subagent.__file__, *args], env=self.env,
+                              capture_output=True, text=True, timeout=15)
+
+    def test_thought_setter_model_mismatch_blocks_start_and_load_without_prompt(self):
+        for flag in ('TEST_THOUGHT_WRONG_MODEL', 'TEST_THOUGHT_OMITS_MODEL'):
+            self.env[flag] = '1'
+            name = flag.lower()
+            result = self.wrapper('run', 'sol', '--name', name, '--cwd', str(self.root),
+                                  '--prompt', 'must not dispatch', '--timeout', '5')
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn('thought setter', result.stderr)
+            self.assertFalse((self.root / 'count').exists())
+            self.env.pop(flag)
+        self.start_sol()
+        self.send('first', True)
+        self.call('close', 'task')
+        self.env['TEST_THOUGHT_WRONG_MODEL'] = '1'
+        result = self.wrapper('resume', 'task', '--timeout', '5')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('thought setter', result.stderr)
+        self.assertEqual((self.root / 'count').read_text(), '1')
+
+    def test_load_without_id_preserves_conflicting_snapshot_and_blocks_dispatch(self):
+        model = self.env['PI_ACP_SOL_MODEL']
+        thought = self.env['PI_ACP_SOL_THOUGHT']
+        self.start_sol()
+        self.send('before', True)
+        self.call('close', 'task')
+        self.env['TEST_LOAD_CONFLICT'] = '1'
+        # Also advertise options so the setup response itself verifies the lane;
+        # there is no later setter that could legitimately repair a snapshot.
+        path = self.root / 'fake.py'
+        source = path.read_text().replace("    elif method == 'session/new':", f"""    elif method == 'session/options':
+        result = dict(configOptions=config(model={model!r}, thought={thought!r}))
+        for opt in result['configOptions']:
+            opt['options'] = [dict(value=opt['currentValue'])]
+    elif method == 'session/new':""")
+        source = source.replace('loadSession=True, promptCapabilities={}',
+                                'loadSession=True, promptCapabilities={}, sessionCapabilities=dict(options={})')
+        path.write_text(source)
+        self.addCleanup(self.call, 'close', 'task', check=False)
+        resumed = self.wrapper('resume', 'task', '--timeout', '5')
+        if resumed.returncode == 0:
+            # An update processed after readiness must still block dispatch.
+            self.until(lambda: any(e['type'] == 'config' and 'different-model' in str(e['data'])
+                                   for e in self.rows('events.jsonl')))
+            blocked = self.wrapper('send', 'task', '--prompt', 'not sent', '--wait')
+            self.assertEqual(blocked.returncode, 1, blocked.stdout)
+            self.assertEqual(json.loads(blocked.stderr)['error_class'], 'lane_blocked')
+        else:
+            self.assertIn('contradictory models', resumed.stderr)
+        self.assertEqual((self.root / 'count').read_text(), '1')
+
+    def test_pre_response_alias_is_scoped_and_required_in_new_and_implicit_load_proofs(self):
+        count = self.root / 'count'
+        self.env['TEST_THOUGHT_ID'] = 'effort'
+        for method in ('new', 'load'):
+            for variant in ('conflict', 'omitted', 'agree', 'unrelated'):
+                with self.subTest(method=method, variant=variant):
+                    count.unlink(missing_ok=True)
+                    self.env['ACP_SESSION_DIR'] = str(self.root / f'{method}-{variant}')
+                    self.path = Path(self.env['ACP_SESSION_DIR']) / 'task'
+                    self.env.pop('TEST_PRE_RESPONSE_ALIAS', None)
+                    try:
+                        if method == 'load':
+                            self.start_sol()
+                            self.send('before load', True)
+                            self.call('close', 'task')
+                        self.env['TEST_PRE_RESPONSE_ALIAS'] = variant
+                        if method == 'load':
+                            started = self.wrapper('resume', 'task', '--timeout', '5')
+                        else:
+                            started = self.call('start', 'pi', '--name', 'task', '--cwd', str(self.root),
+                                                '--role', 'sol', '--model', self.env['PI_ACP_SOL_MODEL'],
+                                                '--thought-level', 'high', check=False)
+                        if variant in ('conflict', 'omitted'):
+                            self.assertEqual(started.returncode, 1, started.stdout)
+                            self.assertIn('thought level', started.stderr)
+                            if method == 'new':
+                                self.assertFalse(count.exists())
+                            else:
+                                self.assertEqual(count.read_text(), '1')
+                        else:
+                            self.assertEqual(started.returncode, 0, started.stderr)
+                            state = self.call('status', 'task')
+                            self.assertTrue(state['lane']['verified'])
+                            ids = ['effort', 'thinking'] if variant == 'agree' else ['effort']
+                            self.assertEqual(state['model_audit']['thought_option_ids'], ids)
+                            sent = self.wrapper('send', 'task', '--prompt', 'verified', '--wait', '--timeout', '5')
+                            self.assertEqual(sent.returncode, 0, sent.stderr)
+                            self.assertTrue(json.loads(sent.stdout)['completed_successfully'])
+                            self.assertEqual(count.read_text(), '1' if method == 'new' else '2')
+                    finally:
+                        self.cleanup_session()
+
+    def test_empty_targeted_cancel_does_not_signal_or_skip_turns(self):
+        self.start()
+        active = self.send('long')['turn_id']
+        self.until(lambda: (self.root / 'count').exists())
+        queued = self.send('queued')['turn_id']
+        for value in ('', '  '):
+            result = self.wrapper('cancel', 'task', '--turn', value)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn('must not be empty', result.stderr)
+        state = self.call('status', 'task')
+        self.assertEqual((state['current_turn_id'], state['queue_length']), (active, 1))
+        self.assertTrue(self.call('cancel', 'task', '--turn', active)['cancel_sent'])
+        self.assertEqual(self.call('wait', 'task', '--turn', queued, '--timeout', '5')['text'], '2:queued')
+
+    def test_late_terminal_outcomes_do_not_auto_continue(self):
+        self.start_sol()
+        for number, stop in enumerate(('refusal', 'max_turn_requests', 'end_turn'), 1):
+            with self.subTest(stop=stop):
+                result = self.wrapper('send', 'task', '--prompt', f'late-stop:{stop}', '--wait',
+                                      '--timeout', '1', '--max-resumes', '2')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                out = json.loads(result.stdout)
+                self.assertEqual(out['stop_reasons'], [stop])
+                self.assertEqual(out['resume_count'], 0)
+                self.assertEqual(out['result']['terminal_proof'], 'prompt_response')
+                self.assertEqual(out['completed_successfully'], stop == 'end_turn')
+                self.assertEqual((self.root / 'count').read_text(), str(number))
+
+    def test_undo_after_provider_rejection_groups_continuation(self):
+        self.start_sol()
+        original = self.wrapper('send', 'task', '--prompt', 'max-tokens', '--wait',
+                                '--timeout', '5', '--max-resumes', '1')
+        self.assertEqual(original.returncode, 0, original.stderr)
+        trace = json.loads(original.stdout)['segments']
+        self.assertEqual([row['stopReason'] for row in trace], ['max_tokens', 'end_turn'])
+        users = [row for row in self.rows('transcript.jsonl') if row['role'] == 'user']
+        self.assertEqual(users[1]['continuation_of'], users[0]['turn_id'])
+        self.send('large-output', True)
+        to_drop = self.send('drop-me', True)['turn_id']
+        failure = self.call('send', 'task', '--prompt', 'provider-rejection', '--wait', check=False)
+        self.assertEqual(failure.returncode, 1, failure.stderr)
+        self.until(lambda: not (self.path / 'control.sock').exists())
+        self.assertEqual(self.call('status', 'task')['status'], 'error')
+        saved = {p: p.read_bytes() for p in (self.path / 'state.json', self.path / 'transcript.jsonl')}
+        try:
+            undone = self.wrapper('undo', 'task', '--to', 'fork', '--timeout', '5')
+            self.assertEqual(undone.returncode, 0, undone.stderr)
+            out = json.loads(undone.stdout)
+            self.assertEqual((out['kept_turns'], out['dropped_turns']), (2, [to_drop]))
+            seed = json.loads((self.path.parent / 'fork' / 'transcript.jsonl').read_text().splitlines()[0])['text']
+            self.assertIn('1:max-tokens2:', seed)
+            self.assertIn('x' * 150_000, seed)
+            self.assertNotIn('drop-me', seed)
+            self.assertTrue(all(p.read_bytes() == contents for p, contents in saved.items()))
+        finally:
+            self.call('close', 'fork', check=False)
+
+    def test_sigint_during_undo_seed_closes_the_actual_fork(self):
+        self.start_sol()
+        self.send('keep', True)
+        self.send('drop', True)
+        self.env['TEST_HOLD_SEED'] = '1'
+        self.addCleanup(self.call, 'close', 'fork', check=False)
+        with subprocess.Popen([sys.executable, pi_subagent.__file__, 'undo', 'task', '--to', 'fork'],
+                              env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+            try:
+                self.until(lambda: (self.root / 'seed-running').exists())
+                proc.send_signal(signal.SIGINT)
+                out, err = proc.communicate(timeout=15)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+            self.assertEqual(proc.returncode, 130, err)
+            self.assertEqual((out, err), ('', ''))
+        fork = self.call('status', 'fork')
+        self.assertEqual(fork['status'], 'closed')
+        self.assertIs(fork['adapter_cleanup_confirmed'], True)
+        self.assertEqual(self.call('status', 'task')['status'], 'idle')
+
+    def test_lane_policy_env_override_is_shared_by_wrapper_and_daemon(self):
+        self.env.update(PI_ACP_SOL_MODEL='test/custom-sol', PI_ACP_SOL_THOUGHT='max')
+        result = self.wrapper('run', 'sol', '--name', 'task', '--cwd', str(self.root),
+                              '--prompt', 'override', '--close', '--timeout', '5')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        out = json.loads(result.stdout)
+        self.assertEqual((out['session']['model'], out['session']['thought_level']), ('test/custom-sol', 'max'))
+        self.assertEqual(out['result']['text'], '1:override')
+
+    def test_undo_sigterm_cleans_seed_and_fork(self):
+        self.start_sol()
+        self.send('keep', True)
+        self.send('drop', True)
+        self.env['TEST_HOLD_SEED'] = '1'
+        self.env['TMPDIR'] = str(self.root)
+        self.addCleanup(self.call, 'close', 'fork', check=False)
+        with subprocess.Popen([sys.executable, pi_subagent.__file__, 'undo', 'task', '--to', 'fork'],
+                              env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+            self.until(lambda: (self.root / 'seed-running').exists())
+            proc.send_signal(signal.SIGTERM)
+            out, err = proc.communicate(timeout=15)
+        self.assertEqual(proc.returncode, 143, err)
+        self.assertEqual((out, err), ('', ''))
+        self.assertEqual(self.call('status', 'fork')['status'], 'closed')
+        self.assertFalse(list(self.root.glob('pi-acp-seed-*')))
+        self.assertEqual(self.call('status', 'task')['status'], 'idle')
+
+    def test_undo_sigterm_during_fork_startup_closes_without_seeding(self):
+        self.start_sol()
+        self.send('keep', True)
+        self.send('drop', True)
+        self.env['TEST_HOLD_STARTUP'] = '1'
+        self.env['TMPDIR'] = str(self.root)
+        self.addCleanup(self.call, 'close', 'fork', check=False)
+        with subprocess.Popen([sys.executable, pi_subagent.__file__, 'undo', 'task', '--to', 'fork',
+                               '--timeout', '7'], env=self.env, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True, start_new_session=True) as proc:
+            try:
+                self.until(lambda: (self.root / 'startup-running').exists())
+                os.killpg(proc.pid, signal.SIGTERM)
+            finally:
+                (self.root / 'release-startup').touch()
+            out, err = proc.communicate(timeout=15)
+        self.assertEqual(proc.returncode, 143, err)
+        self.assertEqual((out, err), ('', ''))
+        fork = self.call('status', 'fork')
+        self.assertEqual(fork['status'], 'closed')
+        self.assertIs(fork['adapter_cleanup_confirmed'], True)
+        rows = (self.path.parent / 'fork' / 'transcript.jsonl').read_text().splitlines()
+        self.assertFalse(any(json.loads(row)['role'] == 'user' for row in rows))
+        self.assertFalse(list(self.root.glob('pi-acp-seed-*')))
+        self.assertEqual(self.call('status', 'task')['status'], 'idle')
 
     def test_cancel_intent_capability_is_live_only_across_resume(self):
-        capability = {'cancel_intent_tracking_runtime': True}
+        capability = {'cancel_intent_tracking_runtime': True, 'linked_continuations': True}
         running = self.start_sol()
         self.assertEqual(running['daemon_capabilities'], capability)
         self.assertEqual(self.call('status', 'task')['daemon_capabilities'], capability)
@@ -342,7 +674,8 @@ class SessionTests(unittest.TestCase):
         acp_session.atomic_state(self.path, dict(saved, daemon_capabilities={'cancel_intent_tracking': True}))
         legacy = dict(self.rows('state.json')[0], status='idle', daemon_instance='legacy',
                       lane=dict(running['lane'], instance='legacy'))
-        with patch.object(pi_subagent, 'call', return_value=legacy) as call:
+        with patch.dict(pi_subagent.ROLES, sol=dict(model='gpt-6.2-sol', thought='high')), \
+                patch.object(pi_subagent, 'call', return_value=legacy) as call:
             with self.assertRaisesRegex(pi_subagent.CallError, 'runtime cancel-intent tracking') as raised:
                 pi_subagent.send('task', 'not sent', None, True, 10, max_resumes=1)
             call.assert_called_once_with('status', 'task')
@@ -387,8 +720,8 @@ class SessionTests(unittest.TestCase):
 
     def test_session_start_rejects_astra_allow(self):
         bad = self.call('start', 'pi', '--name', 'task', '--cwd', str(self.root),
-                        '--role', 'astra', '--model', 'gpt-6.3-astra', '--thought-level', 'high',
-                        '--permission', 'allow', check=False)
+                        '--role', 'astra', '--model', self.env['PI_ACP_ASTRA_MODEL'],
+                        '--thought-level', self.env['PI_ACP_ASTRA_THOUGHT'], '--permission', 'allow', check=False)
         self.assertEqual(bad.returncode, 1, bad.stdout)
         error = json.loads(bad.stderr)
         self.assertEqual(error['error_class'], 'lane_blocked')
@@ -405,11 +738,12 @@ class SessionTests(unittest.TestCase):
         self.assertIs(spawned['lane_verified'], True)
 
         state = self.call('status', 'task')
-        pi_subagent.verify_lane(state, 'astra', spawned['lane_instance'])
-        # A stale or inconsistent status report must not bypass the wrapper's permission check.
-        with patch.object(pi_subagent, 'call', return_value=dict(state, permission='allow')) as call:
-            with self.assertRaises(pi_subagent.CallError) as raised:
-                pi_subagent.send('task', 'not sent', None, False, 10, 'astra', spawned['lane_instance'])
+        with patch.dict(pi_subagent.ROLES, astra=dict(model='gpt-6.3-astra', thought='high')):
+            pi_subagent.verify_lane(state, 'astra', spawned['lane_instance'])
+            # A stale or inconsistent status report must not bypass the wrapper's permission check.
+            with patch.object(pi_subagent, 'call', return_value=dict(state, permission='allow')) as call:
+                with self.assertRaises(pi_subagent.CallError) as raised:
+                    pi_subagent.send('task', 'not sent', None, False, 10, 'astra', spawned['lane_instance'])
         self.assertEqual(raised.exception.details['error_class'], 'lane_blocked')
         call.assert_called_once_with('status', 'task')
 
@@ -451,6 +785,65 @@ class SessionTests(unittest.TestCase):
         self.assertIn('lane verification failed', self.call('send', 'task', '--prompt', 'x', check=False).stderr)
         self.assertEqual((self.root / 'count').read_text(), '1')
 
+    def test_buffered_thought_alias_cannot_be_erased_by_setter_before_dispatch(self):
+        src = self.root / 'fake.py'
+        src.write_text(src.read_text().replace("    elif method == 'session/set_config_option':", """    elif method == 'session/set_config_option':
+        update('config_option_update', configOptions=config() + [
+            dict(id='thinking', category='thought_level', currentValue=review_thought)])"""))
+        self.addCleanup(self.call, 'close', 'task', check=False)
+        result = self.wrapper('run', 'sol', '--name', 'task', '--cwd', str(self.root),
+                              '--prompt', 'must not dispatch', '--timeout', '5')
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('thought options', result.stderr)
+        self.assertFalse((self.root / 'count').exists())
+
+    def test_live_mode_conflict_blocks_next_prompt(self):
+        self.start_sol()
+        self.send('mode-drift', True)
+        self.assertIs(self.call('status', 'task')['lane']['verified'], False)
+        blocked = self.wrapper('send', 'task', '--prompt', 'not sent')
+        self.assertEqual(blocked.returncode, 1)
+        self.assertEqual(json.loads(blocked.stderr)['error_class'], 'lane_blocked')
+        self.assertEqual((self.root / 'count').read_text(), '1')
+
+    def test_live_mode_drift_uses_setter_discovered_effort(self):
+        self.env['TEST_THOUGHT_ID'] = 'effort'
+        src = self.root / 'fake.py'
+        # Force the effort setter so the verified ID comes from its response,
+        # not session/options (which this fixture does not advertise).
+        src.write_text(src.read_text().replace("review_thought = 'high'", "review_thought = 'low'"))
+        state = self.start_sol()
+        self.assertEqual(state['model_audit']['thought_option_id'], 'effort')
+        self.assertEqual(state['model_audit']['thought_verification_source'], 'setter_response')
+        self.assertIs(state['lane']['verified'], True)
+        self.send('mode-drift', True)
+        lane = self.call('status', 'task')['lane']
+        self.assertEqual(lane['thought'], 'low')
+        self.assertIs(lane['verified'], False)
+        blocked = self.wrapper('send', 'task', '--prompt', 'not sent', '--wait')
+        self.assertEqual(blocked.returncode, 1, blocked.stdout)
+        self.assertEqual(json.loads(blocked.stderr)['error_class'], 'lane_blocked')
+        self.assertEqual((self.root / 'count').read_text(), '1')
+
+    def test_live_model_conflict_blocks_next_prompt(self):
+        self.start_sol()
+        self.send('conflicting-config', True)
+        self.assertIs(self.call('status', 'task')['lane']['verified'], False)
+        blocked = self.wrapper('send', 'task', '--prompt', 'not sent')
+        self.assertEqual(blocked.returncode, 1)
+        self.assertEqual(json.loads(blocked.stderr)['error_class'], 'lane_blocked')
+        self.assertEqual((self.root / 'count').read_text(), '1')
+
+    def test_linked_continuation_rejects_an_intervening_turn(self):
+        self.start_sol()
+        parent = self.send('max-tokens', True)['turn_id']
+        self.send('intervening', True)
+        blocked = self.call('send', 'task', '--prompt', pi_subagent.CONTINUE_PROMPT,
+                            '--continuation-of', parent, check=False)
+        self.assertEqual(blocked.returncode, 1)
+        self.assertIn('immediately preceding resumable turn', blocked.stderr)
+        self.assertEqual((self.root / 'count').read_text(), '2')
+
     def test_native_steering_reader_and_cancel(self):
         self.start('--permission', 'ask')
         active = self.send('permission')['turn_id']
@@ -472,6 +865,51 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 1)
         self.assertIn('did not confirm native steering', err)
         self.assertEqual(self.call('wait', 'task', '--turn', queued)['text'], '2:next')
+
+    def start_steerable_lane(self):
+        self.start_sol()
+        active = self.send('steer-running')['turn_id']
+        self.until(lambda: any(e['type'] == 'usage' and e['data']['used'] == 1000 for e in self.rows('events.jsonl')))
+        return active
+
+    def test_native_steering_cannot_reuse_sample_reserved_by_prompt(self):
+        self.start_sol()
+        self.send('long')
+        self.until(lambda: any(e['type'] == 'tool_call' for e in self.rows('events.jsonl')))
+        result = self.call('steer', 'task', '--mode', 'native', '--prompt', 'inject', check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(json.loads(result.stderr)['error_class'], 'context_blocked')
+
+    def test_native_steering_requires_a_new_occupancy_sample_for_each_dispatch(self):
+        self.start_steerable_lane()
+        for prompt in ('inject-refresh', 'inject'):
+            out = self.call('steer', 'task', '--mode', 'native', '--prompt', prompt)
+            self.assertEqual(out['outcome'], 'injected')
+        result = self.call('steer', 'task', '--mode', 'native', '--prompt', 'inject-again', check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(json.loads(result.stderr)['error_class'], 'context_blocked')
+        self.assertEqual((self.root / 'steering').read_text().splitlines(), ['inject-refresh', 'inject'])
+
+    def test_unconfirmed_native_steering_does_not_release_occupancy_sample(self):
+        self.start_steerable_lane()
+        first = self.call('steer', 'task', '--mode', 'native', '--prompt', 'unconfirmed', check=False)
+        self.assertEqual(first.returncode, 1)
+        self.assertIn('did not confirm native steering', first.stderr)
+        second = self.call('steer', 'task', '--mode', 'native', '--prompt', 'inject', check=False)
+        self.assertEqual(second.returncode, 1)
+        self.assertEqual(json.loads(second.stderr)['error_class'], 'context_blocked')
+        self.assertEqual((self.root / 'steering').read_text().splitlines(), ['unconfirmed'])
+
+    def test_queued_prompt_cannot_reuse_sample_reserved_by_native_steering(self):
+        active = self.start_steerable_lane()
+        queued = self.send('queued')['turn_id']
+        out = self.call('steer', 'task', '--mode', 'native', '--prompt', 'inject-finish')
+        self.assertEqual(out['outcome'], 'injected')
+        self.assertEqual(self.call('wait', 'task', '--turn', active)['text'], '1:steered')
+        result = self.call('wait', 'task', '--turn', queued, check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(json.loads(result.stdout)['stopReason'], 'context_blocked')
+        self.assertEqual((self.root / 'count').read_text(), '1')
 
     def test_cancel_running_and_skip_queue(self):
         self.start()
@@ -689,6 +1127,115 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(timed.returncode, 1)
         self.assertIn('timed out', timed.stderr)
 
+    def test_one_turn_cli_refuses_consistent_wrong_thought(self):
+        # Wait for the fake adapter's post-setter drift at the exact boundary
+        # before prompt_turn; the real CLI, setup, reader and dispatch all run.
+        prompt_turn = acp.ACPClient.prompt_turn
+        def after_drift(client, *args):
+            self.until(lambda: (client.config_snapshot() or {}).get('effort') == 'low')
+            return prompt_turn(client, *args)
+
+        for agent, drift, pinned in (('pi', 'mode', True), ('pi', 'snapshot', True),
+                                     ('fake', 'snapshot', True), ('pi', 'snapshot', False)):
+            with self.subTest(agent=agent, drift=drift, pinned=pinned), patch.dict(os.environ, dict(
+                    self.env, TEST_PI='1', TEST_THOUGHT_ID='effort', TEST_SETUP_DRIFT=drift), clear=True):
+                args = ['acp.py', 'run', agent, '--cwd', str(self.root), '--model', 'gpt-6.2-sol',
+                        '--timeout', '10', '--prompt', 'check']
+                if pinned:
+                    args += ['--thought-level', 'high']
+                out, err = io.StringIO(), io.StringIO()
+                with patch.object(sys, 'argv', args), patch.object(acp.ACPClient, 'prompt_turn', after_drift), \
+                     redirect_stdout(out), redirect_stderr(err):
+                    self.assertEqual(acp.main(), 1 if pinned else 0)
+                summary = json.loads(err.getvalue().splitlines()[-1])
+                count = self.root / 'count'
+                if pinned:
+                    self.assertEqual(summary['stopReason'], 'lane_blocked')
+                    self.assertEqual(summary['terminal_proof'], 'not_dispatched')
+                    self.assertEqual(out.getvalue(), '')
+                    self.assertFalse(count.exists())
+                else:
+                    self.assertEqual(summary['stopReason'], 'end_turn')
+                    self.assertEqual(count.read_text(), '1')
+
+    def test_unnamed_session_refuses_wrong_thought_and_recovers_on_high_snapshot(self):
+        for drift in ('mode', 'snapshot'):
+            with self.subTest(drift=drift):
+                count, recovery = self.root / 'count', self.root / 'recover-thought'
+                count.unlink(missing_ok=True)
+                recovery.unlink(missing_ok=True)
+                self.env.update(TEST_SETUP_DRIFT=drift, TEST_THOUGHT_ID='effort',
+                                ACP_SESSION_DIR=str(self.root / drift))
+                self.path = Path(self.env['ACP_SESSION_DIR']) / 'task'
+                self.call('start', 'pi', '--name', 'task', '--cwd', str(self.root),
+                          '--model', 'gpt-6.2-sol', '--thought-level', 'high')
+                try:
+                    drift_event = 'mode' if drift == 'mode' else 'config'
+                    self.until(lambda: any(row['type'] == drift_event and 'low' in str(row['data'])
+                                           for row in self.rows('events.jsonl')))
+                    blocked = self.call('send', 'task', '--prompt', 'not sent', '--wait', check=False)
+                    self.assertEqual(blocked.returncode, 1, blocked.stderr)
+                    self.assertEqual(json.loads(blocked.stdout)['stopReason'], 'lane_blocked')
+                    self.assertFalse(count.exists())
+                    events_before_recovery = len(self.rows('events.jsonl'))
+                    recovery.touch()
+                    self.until(lambda: any(row['type'] == 'config' and 'high' in str(row['data'])
+                                           for row in self.rows('events.jsonl')[events_before_recovery:]))
+                    self.assertEqual(self.send('verified', True)['text'], '1:verified')
+                    self.assertEqual(count.read_text(), '1')
+                finally:
+                    self.cleanup_session()
+
+    def test_unscoped_native_steering_uses_locked_guard_and_dispatch_callback(self):
+        steering = self.root / 'steering'
+        for scope, conflict in ((None, True), (None, False), (('generation', 'turn'), False)):
+            with self.subTest(scope=scope, conflict=conflict):
+                steering.unlink(missing_ok=True)
+                events = io.StringIO()
+                env = dict(self.env, TEST_PI='1', TEST_THOUGHT_ID='effort')
+                if conflict:
+                    env['TEST_STEER_ALIAS_CONFLICT'] = '1'
+                c = acp.ACPClient('pi', dict(command=[sys.executable, str(self.root / 'fake.py')]),
+                                  events, env=env, thought_level='high')
+                c.start()
+                result = []
+                turn = None
+                try:
+                    c.initialize(3)
+                    c.new_session(self.root, 'gpt-6.2-sol', 3)
+                    turn = threading.Thread(target=lambda: result.append(
+                        c.prompt_turn('steer-running', 10, permission_scope=scope)))
+                    turn.start()
+                    self.until(lambda: (c.usage_snapshot() or {}).get('used') == 1000)
+                    if conflict:
+                        self.assertEqual(c.config_snapshot(), {})
+                        with self.assertRaises(acp.PromptBlocked) as blocked:
+                            c.steer_native('inject-not-allowed', timeout=2)
+                        self.assertEqual(blocked.exception.stop, 'lane_blocked')
+                        self.assertFalse(steering.exists())
+                        c.cancel_current()
+                    else:
+                        self.assertEqual(c.steer_native('inject-wrong-scope', timeout=2, scope='wrong'),
+                                         {'outcome': 'promptRequired'})
+                        calls = []
+                        def reserve(config, usage):
+                            calls.append((c.lock.locked(), config['effort'], usage['used']))
+                            raise acp.PromptBlocked('context_blocked', 'test dispatch veto')
+                        with self.assertRaises(acp.PromptBlocked) as blocked:
+                            c.steer_native('inject-vetoed', timeout=2, scope=scope, dispatch_check=reserve)
+                        self.assertEqual(blocked.exception.stop, 'context_blocked')
+                        self.assertEqual(calls, [(True, 'high', 1000)])
+                        self.assertFalse(steering.exists())
+                        self.assertEqual(c.steer_native('inject-finish', timeout=2, scope=scope)['outcome'],
+                                         'injected')
+                        self.assertEqual(steering.read_text().splitlines(), ['inject-finish'])
+                    turn.join(3)
+                    self.assertEqual([stop for stop, _ in result], ['cancelled' if conflict else 'end_turn'])
+                finally:
+                    c.close()
+                    if turn:
+                        turn.join(3)
+
     def test_stale_resume_and_close(self):
         start = self.start()
         self.send('before', True)
@@ -719,6 +1266,73 @@ class SessionTests(unittest.TestCase):
 
 
 class WorkerTests(unittest.TestCase):
+    def test_category_thought_alias_conflict_requires_new_snapshot(self):
+        from acp import ACPClient, PromptBlocked
+
+        model, thought = acp_session.PI_ROLES['sol']
+        other = 'low' if thought != 'low' else 'high'
+        client = ACPClient('pi', {}, io.StringIO(), thought_level=thought)
+        client.session_id = 's1'
+        audit = dict(effective=model, model_verified=True, thought_option_id='effort',
+                     thought_option_ids=['effort'], thought_level_effective=thought, thought_level_verified=True)
+        client.session_model = audit
+        session = Session(None, client, dict(role='sol', agent='pi', model_requested=model,
+                          model_effective=model, model_verified=True, model_audit=audit,
+                          thought_level_requested=thought, permission='deny', sessionId='s1'), io.StringIO())
+
+        def update(kind, **data):
+            client._handle_notification(dict(method='session/update', params=dict(sessionId='s1',
+                                        update=dict(sessionUpdate=kind, **data))))
+
+        def snapshot(effort, thinking, category=True):
+            alias = dict(id='thinking', currentValue=thinking)
+            if category:
+                alias['category'] = 'thought_level'
+            update('config_option_update', configOptions=[dict(id='model', currentValue=model),
+                   dict(id='effort', currentValue=effort), alias])
+
+        update('usage_update', used=1000, size=272000)
+        snapshot(other, other)
+        self.assertFalse(session.lane_status()['verified'])
+        for _ in range(2):
+            update('current_mode_update', currentModeId=thought)
+            self.assertFalse(session.lane_status()['verified'])
+            with self.assertRaises(PromptBlocked) as raised:
+                session.reserve_dispatch('not sent', client.config_snapshot(), client.usage_snapshot())
+            self.assertEqual(raised.exception.stop, 'lane_blocked')
+        snapshot(thought, other, category=False)
+        self.assertFalse(session.lane_status()['verified'])
+        snapshot(thought, thought)
+        self.assertTrue(session.lane_status()['verified'])
+        self.assertEqual(session.reserve_dispatch('allowed', client.config_snapshot(), client.usage_snapshot())['seq'], 1)
+
+    def test_lane_status_requires_explicit_thought_identity_and_agreeing_aliases(self):
+        model, thought = acp_session.PI_ROLES['sol']
+        audit = dict(effective=model, model_verified=True, thought_level_effective=thought,
+                     thought_level_verified=True, thought_option_id='thought_level',
+                     thought_option_ids=['thought_level'])
+        state = dict(role='sol', agent='pi', model_requested=model, model_effective=model,
+                     model_verified=True, thought_level_requested=thought, permission='deny', model_audit=audit)
+        session = Session(None, Mock(permission='deny'), state, io.StringIO())
+        config = dict(model=model, thought_level=thought)
+        other = 'low' if thought != 'low' else 'high'
+        self.assertIs(session.lane_status(config)['verified'], True)
+        for label, identity, live in (
+            ('missing', None, config),
+            ('empty', '', config),
+            ('invalid type', ['thought_level'], config),
+            ('not a thought ID', 'unrelated', dict(config, unrelated=thought)),
+            ('builtin conflict', 'thought_level', dict(config, effort=other)),
+        ):
+            with self.subTest(case=label):
+                audit['thought_option_id'] = identity
+                self.assertIs(session.lane_status(live)['verified'], False)
+        audit.update(thought_option_id='thought_level', thought_option_ids=['thinking', 'thought_level'])
+        self.assertIs(session.lane_status(dict(config, thinking=thought))['verified'], True)
+        self.assertIs(session.lane_status(dict(config, thinking=other))['verified'], False)
+        self.assertIs(session.lane_status(config)['verified'], False)
+        self.assertIs(session.lane_status(None)['verified'], False)
+
     def test_terminal_persistence_failure_and_cleanup(self):
         client = Mock(reader_closed=False, close_ok=True)
         client.prompt_turn.return_value = ('end_turn', 'response')

@@ -14,7 +14,7 @@ class AutoResumeTest(unittest.TestCase):
         self.state = dict(name='task', status='idle', agent='pi', role='sol', permission='deny',
                           daemon_instance='daemon', model_effective=preset['model'], model_verified=True,
                           model_audit=dict(model_verified=True, thought_level_verified=True),
-                          daemon_capabilities=dict(cancel_intent_tracking_runtime=True),
+                          daemon_capabilities=dict(cancel_intent_tracking_runtime=True, linked_continuations=True),
                           lane=dict(role='sol', instance='daemon', verified=True,
                                     model=preset['model'], thought=preset['thought']))
         self.responses = []
@@ -60,7 +60,7 @@ class AutoResumeTest(unittest.TestCase):
                                             '--timeout', '10'))
         continuation = self.turns[1].args
         self.assertEqual(continuation[:5], ('send', 'task', '--lane-instance', 'daemon', '--prompt'))
-        self.assertEqual(continuation[6:], ('--timeout', '10'))
+        self.assertEqual(continuation[6:], ('--timeout', '10', '--continuation-of', 'T1'))
         for fragment in ('output limit', 'Continue the task from where it stopped',
                          'Do not repeat completed tool actions or side effects',
                          'Verify the current state before any mutating action', 'If the task is already complete'):
@@ -202,7 +202,9 @@ class AutoResumeTest(unittest.TestCase):
     def test_positive_limit_requires_runtime_cancel_intent_tracking(self):
         for capabilities in ({}, {'daemon_capabilities': dict(cancel_intent_tracking=True)},
                              {'daemon_capabilities': dict(cancel_intent_tracking_runtime=False)},
-                             {'daemon_capabilities': dict(cancel_intent_tracking_runtime=1)}):
+                             {'daemon_capabilities': dict(cancel_intent_tracking_runtime=1)},
+                             {'daemon_capabilities': dict(cancel_intent_tracking_runtime=True)},
+                             {'daemon_capabilities': dict(cancel_intent_tracking_runtime=True, linked_continuations=1)}):
             with self.subTest(capabilities=capabilities):
                 self.cli_call.reset_mock()
                 self.state.pop('daemon_capabilities', None)

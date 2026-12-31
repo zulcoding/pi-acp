@@ -7,6 +7,7 @@ role, model and thought level with the session daemon before each send.
 Verification is fail-closed: on any mismatch no prompt is sent.
 """
 import argparse
+import fcntl
 import json
 import os
 import re
@@ -17,6 +18,7 @@ import tempfile
 import time
 import subprocess
 import sys
+import signal
 from pathlib import Path
 
 ACP = Path(__file__).resolve().parent / "acp_session.py"
@@ -25,32 +27,20 @@ sys.path.insert(0, str(ACP.parent))
 _dont_write_bytecode = sys.dont_write_bytecode
 try:
     sys.dont_write_bytecode = True
-    from acp import SAME_SESSION_PROOFS, redact_diagnostic, redact_secrets
-    from acp_session import (inspect_transcript, read_permission_token,
-                             send_wait_limit, session_dir, validate_private_dir)
+    from acp import expand, redact_diagnostic, redact_secrets
+    from acp_session import (inspect_transcript, private_file, read_permission_token, read_state,
+                             send_wait_limit, session_dir, validate_private_dir, validate_session)
+    from lane_policy import (CONTEXT_HEADROOM, CONTINUE_PROMPT, MAX_TOKENS, PI_ROLES,
+                             RECOVERY_PROMPT, SEND_WAIT_GRACE, continuation_prompt, valid_lane_permission)
 finally:
     sys.dont_write_bytecode = _dont_write_bytecode
 
-ROLES = {
-    "sol": dict(model=os.environ.get("PI_ACP_SOL_MODEL", "gpt-6.2-sol"),
-                thought=os.environ.get("PI_ACP_SOL_THOUGHT", "high"), job="develop"),
-    "astra": dict(model=os.environ.get("PI_ACP_ASTRA_MODEL", "gpt-6.3-astra"),
-                  thought=os.environ.get("PI_ACP_ASTRA_THOUGHT", "high"), job="review"),
-}
+ROLES = {role: dict(model=model, thought=thought, job=job)
+         for role, job in (("sol", "develop"), ("astra", "review"))
+         for model, thought in (PI_ROLES[role],)}
 DEFAULT_WAIT = 1800
-PROCESS_GRACE = 120
+PROCESS_GRACE = SEND_WAIT_GRACE
 MAX_RESUMES = 3
-CONTINUE_PROMPT = (
-    "The previous turn stopped at the output limit. Continue the task from where it stopped. "
-    "Do not repeat completed tool actions or side effects. Verify the current state before any "
-    "mutating action. If the task is already complete, say so briefly instead of redoing work."
-)
-RECOVERY_PROMPT = (
-    "The previous turn failed. Inspect the current state and verify which actions actually took effect. "
-    "Do not replay the original prompt or repeat completed or uncertain side effects. "
-    "Continue only work you can verify is still needed and safe; if you cannot verify an effect, "
-    "report it instead of retrying it."
-)
 SCHEMA_VERSION = 1  # wrapper output; also used when the daemon predates versioning
 # Qwen Code approval modes mapped onto ACP permission + scope. Qwen's
 # auto-edit auto-approves edits and asks for shell; ACP tool kinds here are
@@ -82,18 +72,12 @@ def resolve_approval(approval_mode, permission, permission_scope):
     return want
 
 
-# Effective send budget mirrors acp_session dispatch guard: cap 272k,
-# reserve 16,384 headroom. Advisory must warn before sends are blocked.
-CONTEXT_CAP_TOKENS = 272_000
-CONTEXT_HEADROOM_TOKENS = 16_384
-
-
 def context_advisory(used, size):
     """(raw remaining, advisory); advisory uses the effective send budget."""
     if type(used) is not int or type(size) is not int or used < 0 or size <= 0:
         return None, None
     remaining = max(0, size - used)
-    effective_remaining = min(CONTEXT_CAP_TOKENS, size) - CONTEXT_HEADROOM_TOKENS - used
+    effective_remaining = min(MAX_TOKENS, size) - CONTEXT_HEADROOM - used
     if effective_remaining <= COMPACT_BUFFER_TOKENS:
         return remaining, "compact_or_fresh_session"
     return remaining, "ok"
@@ -122,9 +106,11 @@ def last_json(text):
         return None
 
 
-def _call_json(*args, timeout, input_text=None):
+def _call_json(*args, timeout, input_text=None, isolate=False):
     # input_text goes to the child's stdin, never argv (permission token).
     extra = {} if input_text is None else {"input": input_text}
+    if isolate:
+        extra['start_new_session'] = True
     try:
         proc = subprocess.run(
             [sys.executable, str(ACP), *args],
@@ -162,8 +148,8 @@ def _call_json(*args, timeout, input_text=None):
     return result
 
 
-def call(*args, timeout=120, input_text=None):
-    result = _call_json(*args, timeout=timeout, input_text=input_text)
+def call(*args, timeout=120, input_text=None, isolate=False):
+    result = _call_json(*args, timeout=timeout, input_text=input_text, isolate=isolate)
     if not isinstance(result, dict):
         raise CallError(f"ACP {args[0]} returned no valid JSON response")
     return result
@@ -420,10 +406,8 @@ def verify_lane(state, role=None, instance=None):
             and (instance is None or instance == info["lane_instance"])
             and info["model"] == state.get("model_effective") == preset["model"]
             and info["model_verified"] is True and info["thought_level"] == preset["thought"]
-            and info["thought_verified"] is True and info["permission"] in ("deny", "ask", "allow")
-            and not (role == "astra" and info["permission"] == "allow")
-            and not (role == "astra" and info["permission"] == "ask"
-                     and info["permission_scope"] == "mutating")):
+            and info["thought_verified"] is True
+            and valid_lane_permission(role, info["permission"], state.get("permission_scope", "all"))):
         raise CallError("Pi subagent lane verification failed; no prompt sent", error_class="lane_blocked", session=info)
     return info
 
@@ -432,18 +416,22 @@ def close_spawned(name, instance):
     return compact(call("close", name, "--lane-instance", instance))
 
 
-def spawn(role, name, cwd, permission, timeout, permission_scope='all'):
-    if role == "astra" and permission == "allow":
-        raise CallError("Astra review sessions cannot use --permission allow", error_class="lane_blocked")
-    if role == "astra" and permission == "ask" and permission_scope == "mutating":
-        raise CallError("Astra review sessions cannot auto-approve read-only tools "
-                        "(--permission ask --permission-scope mutating)", error_class="lane_blocked")
+def spawn(role, name, cwd, permission, timeout, permission_scope='all', *, isolate_start=False):
+    if not valid_lane_permission(role, permission, permission_scope):
+        if role == "astra" and permission == "allow":
+            message = "Astra review sessions cannot use --permission allow"
+        elif role == "astra" and permission == "ask" and permission_scope == "mutating":
+            message = "Astra review sessions cannot auto-approve read-only tools (--permission ask --permission-scope mutating)"
+        else:
+            message = "invalid lane permission or scope"
+        raise CallError(message, error_class="lane_blocked")
     preset = ROLES[role]
     state = call(
         "start", "pi", "--name", name, "--cwd", cwd,
         "--role", role, "--model", preset["model"], "--thought-level", preset["thought"],
         "--permission", permission, "--permission-scope", permission_scope, "--timeout", str(timeout),
         timeout=timeout + PROCESS_GRACE,
+        isolate=isolate_start,
     )
     try:
         info = verify_lane(state, role)
@@ -451,11 +439,14 @@ def spawn(role, name, cwd, permission, timeout, permission_scope='all'):
         instance = state.get("daemon_instance")
         if instance:
             try:
-                close_spawned(name, instance)
+                closed = close_spawned(name, instance)
             except CallError as cleanup:
                 exc.details.update(cleanup_diagnostics(cleanup))
             else:
-                exc.details["closed"] = True
+                exc.details['closed'] = closed.get('adapter_cleanup_confirmed') is True
+                if not exc.details['closed']:
+                    exc.details.update(cleanup_error='spawn cleanup was not confirmed',
+                                       cleanup_error_class='adapter_error')
         raise
     return {"ok": True, "job": preset["job"], **info}
 
@@ -483,10 +474,7 @@ def resume_session(name, role=None, timeout=DEFAULT_WAIT):
     scope = state.get("permission_scope", "all")
     if not (preset and (role is None or role == saved_role)
             and state.get("agent") == "pi"
-            and permission in ("deny", "ask", "allow")
-            and scope in ("all", "mutating")
-            and not (saved_role == "astra" and permission == "allow")
-            and not (saved_role == "astra" and permission == "ask" and scope == "mutating")
+            and valid_lane_permission(saved_role, permission, scope)
             and state.get("model_requested") == preset["model"]
             and state.get("thought_level_requested") == preset["thought"]):
         raise CallError("saved session does not match the current Pi subagent lane; "
@@ -537,12 +525,14 @@ def wait_for_turn(name, turn_id, timeout):
         raise
 
 
-def send_once(name, prompt, file, wait, timeout, role, instance):
+def send_once(name, prompt, file, wait, timeout, role, instance, *, continuation_of=None):
     info = verify_lane(call("status", name), role, instance)
     args = ["send", name, "--lane-instance", info["lane_instance"]]
     args += ["--file", file] if file is not None else ["--prompt", prompt]
     if timeout is not None:
         args += ["--timeout", str(timeout)]
+    if continuation_of is not None:
+        args += ["--continuation-of", continuation_of]
     result = call(*args)
     turn_id = result.get("turn_id")
     if not isinstance(turn_id, str) or not turn_id:
@@ -610,16 +600,7 @@ def resume_diagnostics(segments, unobserved_turn_id=None, *, include_result=Fals
 
 
 def can_resume(result):
-    if result.get("cancel_requested") is True:
-        return False  # never resume a cancelled turn
-    proof = result.get("terminal_proof")
-    if result.get("stopReason") == "max_tokens":
-        # Keep compatibility with older daemons' clean max_tokens results.
-        return (proof in (None, "prompt_response")
-                and result.get("error_class") in (None, "none") and not result.get("error"))
-    return (result.get("stopReason") == "error"
-            and result.get("error_class") in ("timeout", "socket_error")
-            and proof in SAME_SESSION_PROOFS)
+    return continuation_prompt(result) is not None
 
 
 def validate_resume_options(max_resumes, *, wait=True):
@@ -638,8 +619,9 @@ def send(name, prompt, file, wait, timeout, role=None, instance=None, max_resume
         info = verify_lane(state, role, instance)
         capabilities = state.get("daemon_capabilities")
         # Older daemons can echo cancel_intent_tracking from a checkpoint.
-        if not isinstance(capabilities, dict) or capabilities.get("cancel_intent_tracking_runtime") is not True:
-            raise CallError("session daemon does not advertise runtime cancel-intent tracking; "
+        if (not isinstance(capabilities, dict) or capabilities.get("cancel_intent_tracking_runtime") is not True
+                or capabilities.get("linked_continuations") is not True):
+            raise CallError("session daemon does not advertise runtime cancel-intent tracking and linked continuations; "
                             "before using --max-resumes, "
                             "close it, then use pi_subagent.py resume <name> if the adapter supports loadSession; "
                             "otherwise spawn with a fresh name", error_class="lane_blocked", session=info)
@@ -654,11 +636,12 @@ def send(name, prompt, file, wait, timeout, role=None, instance=None, max_resume
     role, instance = out["session"]["role"], out["session"]["lane_instance"]
     segments = [out["result"]]
     for _ in range(max_resumes):
-        if not can_resume(out["result"]):
+        prompt = continuation_prompt(out["result"])
+        if prompt is None:
             break
-        prompt = CONTINUE_PROMPT if out["result"].get("stopReason") == "max_tokens" else RECOVERY_PROMPT
         try:
-            out = send_once(name, prompt, None, True, timeout, role, instance)
+            out = send_once(name, prompt, None, True, timeout, role, instance,
+                            continuation_of=segments[-1]["turn_id"])
         except CallError as exc:
             exc.details.update(resume_diagnostics(segments, exc.details.get("turn_id"),
                                                   result=exc.details.get("result")),
@@ -742,7 +725,7 @@ def undo_turns(rows, drop=1, generation=None):
     """
     if drop < 1:
         raise ValueError("drop must be >= 1")
-    users, pairs, seen_users, seen_assistants = {}, [], set(), set()
+    users, assistants = {}, {}
     for index, row in enumerate(rows):
         if not isinstance(row, dict):
             raise ValueError(f"transcript row {index} is not an object")
@@ -757,29 +740,46 @@ def undo_turns(rows, drop=1, generation=None):
         if not isinstance(row.get("text"), str):
             raise ValueError(f"transcript row {index} has invalid text")
         if role == "user":
-            if turn_id in seen_users:
-                raise ValueError(f"duplicate user turn_id {turn_id}")
-            seen_users.add(turn_id)
+            if turn_id in users:
+                raise ValueError("duplicate user turn_id")
             users[turn_id] = (index, row)
         else:
-            if turn_id in seen_assistants:
-                raise ValueError(f"duplicate assistant turn_id {turn_id}")
-            seen_assistants.add(turn_id)
+            if turn_id in assistants:
+                raise ValueError("duplicate assistant turn_id")
             if turn_id not in users:
-                raise ValueError(f"assistant turn_id {turn_id} has no user row")
-            if _terminal_success(row):
-                user_index, user = users.pop(turn_id)
-                pairs.append((user_index, user, row))
-    # A user turn with no successful terminal row is only tolerable as the
-    # single latest (pending/failed) turn; anything older means incomplete
-    # history and the snapshot cannot be trusted.
-    if users:
-        pending = sorted(users.values())
-        if len(pending) > 1 or (pairs and pending[0][0] < max(p[0] for p in pairs)):
+                raise ValueError("assistant turn_id has no user row")
+            assistants[turn_id] = (index, row)
+
+    # Group continuations in acceptance order, not completion order. An
+    # explicit link must be to the immediately preceding resumable reply.
+    # Older wrappers wrote only the fixed continuation prompt; recognize
+    # that exact text only when the same causal ordering is proven.
+    chains = []
+    prior_id = None
+    for tid, (index, user) in users.items():
+        terminal = assistants.get(tid, (None, None))[1]
+        previous_index, previous = assistants.get(prior_id, (None, None))
+        expected = continuation_prompt(previous) if previous is not None else None
+        follows = expected is not None and previous_index < index and user['text'] == expected
+        if 'continuation_of' in user:
+            parent = user['continuation_of']
+            if parent is None:
+                follows = False  # explicit standalone turn, even if the text matches
+            elif not follows or parent != prior_id:
+                raise ValueError('invalid continuation link')
+        if follows:
+            chains[-1][1].append(terminal)
+        else:
+            chains.append((user, [terminal]))
+        prior_id = tid
+
+    pairs = []
+    for index, (user, terminals) in enumerate(chains):
+        last = terminals[-1]
+        if last is not None and _terminal_success(last):
+            pairs.append((user, dict(last, text=''.join(row['text'] for row in terminals))))
+        elif index != len(chains) - 1:
             raise ValueError("transcript has incomplete non-latest turn(s)")
-    # Turn order is user-row order, not assistant-completion order: a late
-    # terminal row must not make an older turn look like the latest one.
-    pairs = [(user, assistant) for _, user, assistant in sorted(pairs)]
     if drop > len(pairs):
         raise ValueError(f"cannot undo {drop} turn(s); only {len(pairs)} completed")
     return pairs[:-drop], pairs[-drop:]
@@ -814,6 +814,53 @@ def undo_seed_prompt(kept, dropped):
     ])
 
 
+def read_undo_rows(path):
+    try:
+        validate_session(path)
+        stream = private_file(path / 'transcript.jsonl', 'r')
+    except (OSError, ValueError):
+        raise CallError('undo requires a private, owner-only regular transcript', error_class='lane_blocked') from None
+    try:
+        with stream:
+            rows = []
+            for line in stream:
+                if not line.endswith('\n'):
+                    raise ValueError('unterminated record')
+                if line.strip():
+                    rows.append(json.loads(line))
+            return rows
+    except (OSError, ValueError):
+        raise CallError('undo could not read a complete, valid transcript', error_class='lane_blocked') from None
+
+
+def offline_undo_snapshot(path):
+    # A daemon holds this lock exclusively. Hold a shared lock across both
+    # reads so a concurrent resume cannot rewrite/reconcile either file.
+    try:
+        validate_session(path)
+        with private_file(path / 'daemon.lock', 'a+') as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            state = read_state(path)
+            role = state.get('role')
+            preset = ROLES.get(role) if isinstance(role, str) else None
+            permission, scope = state.get('permission'), state.get('permission_scope', 'all')
+            if not (preset and state.get('agent') == 'pi'
+                    and state.get('model_requested') == preset['model']
+                    and state.get('thought_level_requested') == preset['thought']
+                    and valid_lane_permission(role, permission, scope)):
+                raise CallError('undo checkpoint does not match the current Pi lane', error_class='lane_blocked')
+            return state, dict(role=role, permission=permission, permission_scope=scope), read_undo_rows(path)
+    except (OSError, ValueError, AttributeError):
+        raise CallError('undo could not read a stable offline checkpoint', error_class='lane_blocked') from None
+
+
+def undo_cleanup_details(name, new_name, *, failed):
+    details = dict(undone_from=name, name=new_name, closed={'ok': not failed})
+    if failed:
+        details.update(cleanup_error='undo fork cleanup was not confirmed', cleanup_error_class='adapter_error')
+    return details
+
+
 def undo(name, new_name, drop=1, timeout=DEFAULT_WAIT, allow_active_reseed=False):
     """Fork `name` into `new_name` without its last `drop` completed turns.
 
@@ -825,77 +872,103 @@ def undo(name, new_name, drop=1, timeout=DEFAULT_WAIT, allow_active_reseed=False
     permission/scope, accepting that kept history is model-readable in an
     active session. History is rebilled as input; the source is untouched.
     """
-    state = call("status", name)
-    info = verify_lane(state)
-    if (state.get("status") != "idle" or state.get("current_turn_id")
-            or state.get("queue_length")):
-        raise CallError("undo source session is not idle; snapshot would be unstable",
-                        error_class="lane_blocked", name=name)
+    state = call('status', name)
     path = session_dir(name)
-    rows, malformed = [], 0
-    transcript = path / "transcript.jsonl"
-    if transcript.is_file():
-        # One read = one snapshot; malformed lines fail closed, never skip.
-        for line in transcript.read_bytes().decode("utf-8").splitlines():
-            if not line.strip():
-                continue
-            try:
-                rows.append(json.loads(line))
-            except ValueError:
-                malformed += 1
-    if malformed:
-        raise CallError(f"undo transcript has {malformed} malformed line(s); refusing",
-                        error_class="lane_blocked", name=name)
-    report = inspect_transcript(rows, expected_generation=state.get("generation"))
-    if (not report["history_consistent"] or report["pending"] > 1
-            or report["completed"] != state.get("turns_completed")):
-        raise CallError("undo transcript does not reconcile with source state; refusing",
-                        error_class="lane_blocked", name=name, history_report=report)
+    if state.get('status') in ('idle', 'running'):
+        info = verify_lane(state)
+        if state.get('status') != 'idle' or state.get('current_turn_id') or state.get('queue_length'):
+            raise CallError('undo source session is not idle; snapshot would be unstable',
+                            error_class='lane_blocked', name=name)
+        rows = read_undo_rows(path)
+        # Re-verify that the live source did not move under the snapshot.
+        state2 = call('status', name)
+        verify_lane(state2, info['role'], info['lane_instance'])
+        if any(state2.get(key) != state.get(key) for key in (
+                'status', 'current_turn_id', 'queue_length', 'generation', 'turns_completed', 'updated_ts')):
+            raise CallError('undo source changed during snapshot; retry', error_class='lane_blocked', name=name)
+    else:
+        state, info, rows = offline_undo_snapshot(path)
+    generation = state.get('generation')
+    if not isinstance(generation, str) or not generation or not isinstance(state.get('cwd'), str):
+        raise CallError('undo checkpoint is missing its generation or working directory', error_class='lane_blocked')
     try:
-        kept, dropped = undo_turns(rows, drop, generation=state.get("generation"))
-    except ValueError as exc:
-        raise CallError(f"undo transcript invalid: {exc}",
-                        error_class="lane_blocked", name=name) from exc
-    # Re-verify the source did not move under the snapshot.
-    state2 = call("status", name)
-    info2 = verify_lane(state2)
-    if (info2["lane_instance"] != info["lane_instance"]
-            or state2.get("generation") != state.get("generation")
-            or state2.get("turns_completed") != state.get("turns_completed")
-            or state2.get("status") != "idle"):
-        raise CallError("undo source changed during snapshot; retry",
-                        error_class="lane_blocked", name=name)
+        kept, dropped = undo_turns(rows, drop, generation=generation)
+        report = inspect_transcript(rows, expected_generation=generation)
+    except (ValueError, TypeError) as exc:
+        message = str(exc) if isinstance(exc, ValueError) else 'invalid record fields'
+        raise CallError(f'undo transcript invalid: {message}', error_class='lane_blocked', name=name) from None
+    completed = state.get('turns_completed')
+    if (not report['history_consistent'] or report['pending'] > 1
+            or type(completed) is not int or report['completed'] != completed):
+        raise CallError('undo transcript does not reconcile with source state; refusing',
+                        error_class='lane_blocked', name=name)
     fork_permission = info["permission"] if allow_active_reseed else "deny"
     fork_scope = info["permission_scope"] if allow_active_reseed else "all"
-    spawned = spawn(info["role"], new_name, state["cwd"], fork_permission,
-                    timeout, fork_scope)
+    spawned = None
+    deferred = True
+    interruption = None
+    previous_handlers = {}
+
+    def interrupt(signum, _frame):
+        nonlocal interruption
+        if interruption is not None:
+            return
+        interruption = SystemExit(143) if signum == signal.SIGTERM else KeyboardInterrupt()
+        if not deferred:
+            raise interruption
+
     try:
-        # Effective fork permission from the adapter audit, before seeding.
-        if (spawned.get("permission") != fork_permission
-                or spawned.get("permission_scope") != fork_scope
-                or spawned.get("lane_verified") is not True):
-            raise CallError("undo fork permission not verified before seed",
-                            error_class="lane_blocked", spawned=spawned)
-        out = send(new_name, undo_seed_prompt(kept, dropped), None, True, timeout,
-                   info["role"], spawned["lane_instance"])
-        result = out.get("result") or {}
-        if (out.get("completed_successfully") is not True
-                or result.get("stopReason") != "end_turn"
-                or str(result.get("text", "")).strip() != "UNDO-SEED-ACK"):
-            raise CallError("undo seed did not complete with UNDO-SEED-ACK",
-                            error_class="seed_failed", seed_result=result)
-    except Exception as exc:
-        # Never leave an unreported live fork behind a failed seed send.
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            previous_handlers[signum] = signal.signal(signum, interrupt)
         try:
-            closed = close_spawned(new_name, spawned["lane_instance"])
-        except Exception as close_exc:
-            closed = {"ok": False, "error": str(close_exc)}
-        details = {"undone_from": name, "name": new_name,
-                   "spawned": spawned, "closed": closed}
-        if isinstance(exc, CallError):
-            exc.details.update(details)
-            raise
-        raise CallError(f"undo seed send failed: {exc}", **details) from exc
+            # Finish bounded startup so we can close our instance, not a
+            # same-named daemon owned by another invocation. Isolate the
+            # launcher so a process-group interrupt can't break the handoff.
+            spawned = spawn(info['role'], new_name, state['cwd'], fork_permission, timeout, fork_scope,
+                            isolate_start=True)
+            deferred = False
+            if interruption is not None:
+                raise interruption
+            if (spawned.get('permission') != fork_permission
+                    or spawned.get('permission_scope') != fork_scope
+                    or spawned.get('lane_verified') is not True):
+                raise CallError('undo fork permission not verified before seed', error_class='lane_blocked')
+            # Pass the seed by private file, not via argv.
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', prefix='pi-acp-seed-') as seed:
+                seed.write(undo_seed_prompt(kept, dropped))
+                seed.flush()
+                out = send(new_name, None, seed.name, True, timeout, info['role'], spawned['lane_instance'])
+            result = out.get('result') or {}
+            if (out.get('completed_successfully') is not True or result.get('stopReason') != 'end_turn'
+                    or not isinstance(result.get('text'), str) or result['text'].strip() != 'UNDO-SEED-ACK'):
+                raise CallError('undo seed did not complete with UNDO-SEED-ACK', error_class='seed_failed')
+        except BaseException as exc:
+            deferred = True  # repeated signals must not interrupt teardown
+            if spawned is None:
+                if interruption is not None:
+                    if isinstance(exc, CallError) and exc.details.get('cleanup_error'):
+                        print(json.dumps(undo_cleanup_details(name, new_name, failed=True)), file=sys.stderr)
+                    raise interruption from None
+                raise  # spawn owns cleanup before handoff
+            # Do not expose seed output or downstream exception details.
+            try:
+                closed = close_spawned(new_name, spawned['lane_instance'])
+                cleanup_failed = closed.get('adapter_cleanup_confirmed') is not True
+            except BaseException:
+                cleanup_failed = True
+            details = undo_cleanup_details(name, new_name, failed=cleanup_failed)
+            if interruption is not None or not isinstance(exc, Exception):
+                if cleanup_failed:
+                    print(json.dumps(details), file=sys.stderr)
+                if interruption is not None:
+                    raise interruption from None
+                raise
+            message = ('undo seed or fork verification failed; see private session records'
+                       if not cleanup_failed else 'undo seed failed and fork cleanup was not confirmed')
+            raise CallError(message, error_class='seed_failed', **details) from None
+    finally:
+        for signum, previous in previous_handlers.items():
+            signal.signal(signum, previous)
     return {"ok": True, "undone_from": name, "name": new_name,
             "dropped_turns": [u.get("turn_id") for u, _ in dropped],
             "kept_turns": len(kept), "rebilled_as_input": True,
@@ -911,16 +984,20 @@ def doctor_check(name, status, detail, remediation=None):
     return row
 
 
-def doctor_node():
-    install = 'Install Node.js 22 or newer and put node on PATH.'
-    node = shutil.which('node')
+def doctor_node(resolved):
+    install = "Install Node.js 22 or newer and add node to the adapter's effective PATH."
+    if resolved is None:
+        return doctor_check('node', 'fail', 'Cannot verify Node.js without a valid registry.',
+                            'Fix agents.json or ACP_AGENTS_JSON first, then rerun doctor.')
+    _, effective_path = resolved
+    node = shutil.which('node', path=effective_path)
     if not node:
-        return doctor_check('node', 'fail', 'Node.js is not on PATH.', install)
+        return doctor_check('node', 'fail', "Node.js is not on the adapter's effective PATH.", install)
     try:
         # Probe only the Node executable; don't forward credentials or loader options.
         proc = subprocess.run([node, '--version'], stdin=subprocess.DEVNULL, capture_output=True,
                               text=True, encoding='ascii', errors='replace', timeout=5,
-                              env={'PATH': os.environ.get('PATH', os.defpath)})
+                              env={'PATH': effective_path})
     except subprocess.TimeoutExpired:
         return doctor_check('node', 'fail', 'node --version timed out.', install)
     except OSError:
@@ -960,9 +1037,8 @@ def doctor_registry(repo):
     # against the parent environment; the child PATH is the registry
     # env PATH (expanded) when set, else the parent PATH. Surrogate
     # hooks are never run by doctor.
-    expanded = os.path.expandvars(os.path.expanduser(command[0]))
-    effective_path = (os.path.expandvars(os.path.expanduser(env['PATH']))
-                      if 'PATH' in env else os.environ.get('PATH', ''))
+    expanded = expand(command[0])
+    effective_path = expand(env['PATH']) if 'PATH' in env else os.environ.get('PATH', os.defpath)
     return (doctor_check('agents_registry', 'pass', 'The registry has a valid agents.pi.command.'),
             (expanded, effective_path))
 
@@ -1133,7 +1209,7 @@ def doctor():
     checks = [
         doctor_check('python', 'pass', 'Python meets the minimum (3.10).') if sys.version_info >= (3, 10) else
         doctor_check('python', 'fail', 'Python is older than 3.10.', 'Install and run with Python 3.10 or newer.'),
-        doctor_node(),
+        doctor_node(command),
         doctor_pi(command),
         registry,
         adapter_check,
@@ -1299,7 +1375,9 @@ def main():
         state = call("status", a.name)
         out = {"ok": True, **compact(state), "pending_permissions": state.get("pending_permissions", [])}
     elif a.cmd == "cancel":
-        target = ["--turn", a.turn] if a.turn else []
+        if a.turn is not None and not a.turn.strip():
+            parser.error('cancel --turn must not be empty')
+        target = ["--turn", a.turn] if a.turn is not None else []
         out = {"ok": True, **call("cancel", a.name, *target)}
     else:
         out = {"ok": True, **compact(call(a.cmd, a.name))}
@@ -1314,3 +1392,5 @@ if __name__ == "__main__":
     except CallError as exc:
         print(json.dumps(exc.details, ensure_ascii=False), file=sys.stderr)
         raise SystemExit(1) from None
+    except KeyboardInterrupt:
+        raise SystemExit(130) from None

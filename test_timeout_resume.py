@@ -27,6 +27,19 @@ class Classify(unittest.TestCase):
     def test_timeout(self):
         self.assertEqual(acp_session.classify_error(TimeoutError('x')), 'timeout')
 
+    def test_auth_rejections_beat_socket_phrases(self):
+        for status in (401, 403):
+            error = AdapterRPCError('session/prompt', {'code': -32603,
+                'message': f'HTTP {status} Forbidden; socket hang up'})
+            self.assertEqual(acp_session.classify_error(error), 'adapter_error')
+
+    def test_structured_rate_and_upstream_errors_beat_socket_phrases(self):
+        for code, message, expected in ((429, 'Too many requests; other side closed', 'rate_limit_429'),
+                                        (503, 'Service unavailable; socket hang up', 'upstream_503')):
+            with self.subTest(code=code):
+                error = acp.AdapterRPCError('session/prompt', {'code': code, 'message': message})
+                self.assertEqual(acp_session.classify_error(error), expected)
+
 
 class CanResume(unittest.TestCase):
     def test_timeout_socket_requires_prompt_proof(self):
@@ -34,7 +47,8 @@ class CanResume(unittest.TestCase):
             for proof in (None, 'not_dispatched', 'uncertain', 'transport_closed', 'prompt_response', 'cancel_ack'):
                 with self.subTest(error_class=error_class, proof=proof):
                     row = dict(stopReason='error', error_class=error_class, error='x', terminal_proof=proof)
-                    self.assertEqual(pi_subagent.can_resume(row), proof in ('prompt_response', 'cancel_ack'))
+                    expected = 'cancel_ack' if error_class == 'timeout' else 'prompt_response'
+                    self.assertEqual(pi_subagent.can_resume(row), proof == expected)
                     self.assertFalse(pi_subagent.can_resume(dict(row, cancel_requested=True)))
 
     def test_other_stops(self):
@@ -114,6 +128,91 @@ class RequestTests(unittest.TestCase):
 
 
 class TimeoutSessionTests(unittest.TestCase):
+    def test_structured_rate_and_upstream_socket_errors_during_cancel_grace_keep_class(self):
+        cases = ((429, 429, 'rate_limit_429'), (503, 503, 'upstream_503'),
+                 (-32603, 429, 'rate_limit_429'), (-32000, 503, 'upstream_503'))
+        for index, (code, status, expected) in enumerate(cases):
+            with self.subTest(code=code, http_status=status):
+                source = fixtures.FAKE.replace("'long', 'ignore-cancel', 'drift-on-cancel'",
+                                              "'long', 'ignore-cancel', 'grace-structured', 'drift-on-cancel'")
+                source = source.replace("        if pending is not None and prompt == 'exit-on-cancel':", f"""        if pending is not None and prompt == 'grace-structured':
+            send(id=pending, error=dict(code={code}, message='HTTP {status}: provider rejected; socket hang up'))
+            pending = None
+        elif pending is not None and prompt == 'exit-on-cancel':""")
+                source = source.replace("ignore_cancel = prompt == 'ignore-cancel'",
+                                        "ignore_cancel = prompt in ('ignore-cancel', 'grace-structured')")
+                if index:
+                    self.cleanup_session()
+                    self.setUp()
+                (self.root / 'fake.py').write_text(source)
+                self.env.update(PI_ACP_SILENCE_TIMEOUT='1', PI_ACP_SOL_MODEL='gpt-6.2-sol', PI_ACP_SOL_THOUGHT='high')
+                fixtures.SessionTests.start_sol(self)
+                cmd = [sys.executable, pi_subagent.__file__, 'send', 'task', '--prompt', 'grace-structured',
+                       '--wait', '--timeout', '2', '--max-resumes', '2']
+                proc = subprocess.run(cmd, env=self.env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                out = json.loads(proc.stdout)
+                row = out['result']
+                self.assertEqual((row['error_class'], row['terminal_proof']), (expected, 'prompt_response'))
+                self.assertEqual(out['resume_count'], 0)
+                self.assertFalse(out['completed_successfully'])
+                self.assertEqual((self.root / 'count').read_text(), '1')
+                self.call('close', 'task', check=False)
+
+    def test_generic_http_rejection_socket_errors_during_cancel_grace_are_not_resumed(self):
+        for index, status in enumerate((400, 402, 422)):
+            with self.subTest(http_status=status):
+                if index:
+                    self.cleanup_session(); self.setUp()
+                source = fixtures.FAKE.replace("'long', 'ignore-cancel', 'drift-on-cancel'",
+                                              "'long', 'ignore-cancel', 'grace-structured', 'drift-on-cancel'")
+                source = source.replace("        if pending is not None and prompt == 'exit-on-cancel':", f"""        if pending is not None and prompt == 'grace-structured':
+            send(id=pending, error=dict(code=-32603, message='HTTP {status} rejection; UND_ERR_SOCKET other side closed'))
+            send(id=pending, result=dict(stopReason='cancelled'))
+            pending = None
+        elif pending is not None and prompt == 'exit-on-cancel':""")
+                source = source.replace("ignore_cancel = prompt == 'ignore-cancel'",
+                                        "ignore_cancel = prompt in ('ignore-cancel', 'grace-structured')")
+                (self.root / 'fake.py').write_text(source)
+                self.env.update(PI_ACP_SILENCE_TIMEOUT='1', PI_ACP_SOL_MODEL='gpt-6.2-sol', PI_ACP_SOL_THOUGHT='high')
+                fixtures.SessionTests.start_sol(self)
+                cmd = [sys.executable, pi_subagent.__file__, 'send', 'task', '--prompt', 'grace-structured',
+                       '--wait', '--timeout', '2', '--max-resumes', '2']
+                proc = subprocess.run(cmd, env=self.env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                out = json.loads(proc.stdout); row = out['result']
+                self.assertEqual((row['error_class'], row['terminal_proof']), ('adapter_error', 'prompt_response'))
+                self.assertEqual((out['resume_count'], out['completed_successfully']), (0, False))
+                self.assertEqual((self.root / 'count').read_text(), '1')
+                self.call('close', 'task', check=False)
+
+    def test_auth_rejection_socket_errors_during_cancel_grace_are_not_resumed(self):
+        for index, status in enumerate((401, 403)):
+            with self.subTest(http_status=status):
+                if index:
+                    self.cleanup_session(); self.setUp()
+                source = fixtures.FAKE.replace("'long', 'ignore-cancel', 'drift-on-cancel'",
+                                              "'long', 'ignore-cancel', 'grace-structured', 'drift-on-cancel'")
+                source = source.replace("        if pending is not None and prompt == 'exit-on-cancel':", f"""        if pending is not None and prompt == 'grace-structured':
+            send(id=pending, error=dict(code=-32603, message='HTTP {status}: forbidden; socket hang up'))
+            pending = None
+        elif pending is not None and prompt == 'exit-on-cancel':""")
+                source = source.replace("ignore_cancel = prompt == 'ignore-cancel'",
+                                        "ignore_cancel = prompt in ('ignore-cancel', 'grace-structured')")
+                (self.root / 'fake.py').write_text(source)
+                self.env.update(PI_ACP_SILENCE_TIMEOUT='1', PI_ACP_SOL_MODEL='gpt-6.2-sol', PI_ACP_SOL_THOUGHT='high')
+                fixtures.SessionTests.start_sol(self)
+                cmd = [sys.executable, pi_subagent.__file__, 'send', 'task', '--prompt', 'grace-structured',
+                       '--wait', '--timeout', '2', '--max-resumes', '2']
+                proc = subprocess.run(cmd, env=self.env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                out = json.loads(proc.stdout); row = out['result']
+                self.assertEqual((row['error_class'], row['terminal_proof']), ('adapter_error', 'prompt_response'))
+                self.assertEqual(out['resume_count'], 0)
+                self.assertFalse(out['completed_successfully'])
+                self.assertEqual((self.root / 'count').read_text(), '1')
+                self.call('close', 'task', check=False)
+
     # Reuse the test harness but not SessionTests' test cases.
     setUp = fixtures.SessionTests.setUp
     cleanup_session = fixtures.SessionTests.cleanup_session

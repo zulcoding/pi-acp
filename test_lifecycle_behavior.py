@@ -36,7 +36,7 @@ class LifecycleBehavior(unittest.TestCase):
             permission='deny', daemon_instance='daemon',
             model_effective=preset['model'], model_verified=True,
             model_audit=dict(model_verified=True, thought_level_verified=True),
-            daemon_capabilities=dict(cancel_intent_tracking_runtime=True),
+            daemon_capabilities=dict(cancel_intent_tracking_runtime=True, linked_continuations=True),
             lane=dict(role='sol', instance='daemon', verified=True,
                       model=preset['model'], thought=preset['thought']))
         self.actions = []

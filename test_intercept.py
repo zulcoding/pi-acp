@@ -136,7 +136,7 @@ class CapabilityModes(unittest.TestCase):
         with self.assertRaises(ValueError):
             c.steer_native('x')
         c.steering_supported = True
-        c.request = lambda m, params, timeout, cancelled=None: dict(outcome='injected')
+        c.request = lambda m, params, timeout, **kwargs: dict(outcome='injected')
         self.assertEqual(c.steer_native('x')['outcome'], 'injected')
 
     def test_interrupt_restart_front_of_queue(self):
