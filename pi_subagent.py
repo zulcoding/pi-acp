@@ -307,7 +307,8 @@ def session_events(name, tail=100, role=None):
     try:
         with tempfile.TemporaryFile() as stderr_file:
             proc = subprocess.Popen(
-                [sys.executable, str(ACP), "events", name, "--tail", str(tail)],
+                [sys.executable, str(ACP), "events", name, "--tail", str(tail),
+                 "--max-bytes", str(EVENTS_MAX_BYTES)],
                 stdout=subprocess.PIPE, stderr=stderr_file, text=True,
             )
             try:
@@ -327,9 +328,13 @@ def session_events(name, tail=100, role=None):
                 raise
             finally:
                 proc.stdout.close()
+            stderr_file.seek(0)
+            stderr_text = stderr_file.read().decode("utf-8", "replace")
+            if not truncated and proc.returncode == 0:
+                note = last_json(stderr_text)
+                truncated = isinstance(note, dict) and note.get("truncated") is True
             if proc.returncode and not truncated:
-                stderr_file.seek(0)
-                reported = last_json(stderr_file.read().decode("utf-8", "replace"))
+                reported = last_json(stderr_text)
                 details = reported if isinstance(reported, dict) and reported.get("error") else {}
                 raise CallError(details.get("error") or f"ACP events exited {proc.returncode}",
                                 error_class=details.get("error_class") or "adapter_error")
@@ -349,6 +354,16 @@ def session_events(name, tail=100, role=None):
         if not isinstance(row, dict):
             raise CallError("ACP events returned a malformed event row")
         events.append(redact_secrets(row))
+    # Redaction can expand rows ([redacted] vs a short value), so enforce
+    # the same budget on the serialized events payload, newest kept.
+    sizes = [len(json.dumps(event, ensure_ascii=False).encode()) for event in events]
+    total = sum(sizes) + 2 * max(0, len(events) - 1) + 2
+    drop = 0  # drop oldest first; a tail keeps the most recent rows
+    while drop < len(events) and total > EVENTS_MAX_BYTES:
+        total -= sizes[drop] + (2 if len(events) - drop > 1 else 0)
+        drop += 1
+        truncated = True
+    events = events[drop:]
     return {"ok": True, "name": name, "tail": tail, "count": len(events),
             "truncated": truncated, "byte_budget": EVENTS_MAX_BYTES,
             "events": events}

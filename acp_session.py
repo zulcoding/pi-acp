@@ -1165,9 +1165,16 @@ def wait_result(path, turn_id, timeout):
         return versioned(dict(status='wait_timeout', turn_id=turn_id, error=str(exc), error_class='timeout'))
 
 
-def tail_lines(path, count, chunk=65536):
-    """Last `count` complete (newline-terminated) lines, bounded reverse reads."""
-    lines, buf = [], b''
+def tail_lines(path, count, chunk=65536, max_bytes=None):
+    """Last `count` complete (newline-terminated) lines, bounded reverse reads.
+
+    With `max_bytes`, memory stays O(max_bytes + chunk) however large a
+    single row is: reading stops at the first (from the end) row that
+    would exceed the budget, keeping only complete recent rows that fit.
+    Returns (lines, truncated) when max_bytes is set, else lines.
+    """
+    lines, buf, kept = [], b'', 0
+    truncated = False
     with path.open('rb') as stream:
         stream.seek(0, os.SEEK_END)
         pos = stream.tell()
@@ -1175,6 +1182,7 @@ def tail_lines(path, count, chunk=65536):
         if pos:
             stream.seek(pos - 1)
             ends_nl = stream.read(1) == b'\n'
+        partial_pending = not ends_nl
         while pos > 0 and len(lines) <= count:
             step = min(chunk, pos)
             pos -= step
@@ -1182,13 +1190,42 @@ def tail_lines(path, count, chunk=65536):
             buf = stream.read(step) + buf
             parts = buf.split(b'\n')
             buf = parts[0]
-            lines = [p + b'\n' for p in parts[1:] if p] + lines
-        if pos == 0 and buf.strip():
-            lines = [buf + b'\n'] + lines
-    if not ends_nl and lines:
+            fresh = [p + b'\n' for p in parts[1:] if p]
+            if partial_pending and fresh:
+                fresh = fresh[:-1]  # unterminated final fragment, not a row
+                partial_pending = False
+            if max_bytes is None:
+                lines = fresh + lines
+                continue
+            # Admit fresh rows newest-first until count/byte budget fills;
+            # stop (truncated) rather than skipping an oversized row.
+            admitted = []
+            for row in reversed(fresh):
+                if len(lines) + len(admitted) >= count:
+                    break
+                if kept + len(row) > max_bytes:
+                    truncated = True
+                    break
+                admitted.append(row)
+                kept += len(row)
+            lines = list(reversed(admitted)) + lines
+            if truncated or len(lines) >= count:
+                break
+            if len(buf) > max_bytes:
+                # The next complete row starts with this fragment, so it
+                # alone exceeds the budget; do not keep reading it in.
+                truncated = True
+                break
+        if pos == 0 and buf.strip() and not truncated and len(lines) < count:
+            row = buf + b'\n'
+            if max_bytes is not None and kept + len(row) > max_bytes:
+                truncated = True
+            else:
+                lines = [row] + lines
+    if partial_pending and lines:
         lines = lines[:-1]  # unterminated final fragment is not complete
-    return [l.decode('utf-8', 'replace') for l in lines[-count:]]
-
+    decoded = [l.decode('utf-8', 'replace') for l in lines[-count:]]
+    return (decoded, truncated) if max_bytes is not None else decoded
 
 def start_options(a):
     agents = load_registry()
@@ -1258,6 +1295,8 @@ def main():
         child.add_argument('name')
         if cmd == 'events':
             child.add_argument('--tail', type=positive)
+            child.add_argument('--max-bytes', type=positive,
+                               help='byte budget for the tail; truncation is reported on stderr as JSON')
         if cmd == 'cancel':
             child.add_argument('--turn', help='cancel only this active turn, leaving queued prompts alone')
         if cmd == 'close':
@@ -1348,11 +1387,18 @@ def dispatch(a):
             result = launch(path, {}, saved['timeout'], resume=True)
         elif a.cmd == 'events':
             validate_session(path)
-            if a.tail is None:
+            if a.tail is None and a.max_bytes is None:
                 with (path / 'events.jsonl').open(encoding='utf-8') as stream:
                     sys.stdout.writelines(stream)
-            else:
+            elif a.max_bytes is None:
                 sys.stdout.writelines(tail_lines(path / 'events.jsonl', a.tail))
+            else:
+                rows, truncated = tail_lines(path / 'events.jsonl', a.tail or 1000,
+                                             max_bytes=a.max_bytes)
+                sys.stdout.writelines(rows)
+                if truncated:
+                    print(json.dumps(dict(truncated=True, max_bytes=a.max_bytes)),
+                          file=sys.stderr)
             return 0
         elif a.cmd in ('send', 'steer'):
             if a.mode == 'native' and a.wait:

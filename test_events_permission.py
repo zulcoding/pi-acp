@@ -50,7 +50,8 @@ class EventsTests(unittest.TestCase):
             out = wrapper.session_events("demo")
         args, kwargs = popen.call_args
         self.assertEqual(args[0], [sys.executable, str(wrapper.ACP), "events", "demo",
-                                   "--tail", "100"])
+                                   "--tail", "100", "--max-bytes",
+                                   str(wrapper.EVENTS_MAX_BYTES)])
         self.assertEqual(kwargs["stdout"], subprocess.PIPE)
         self.assertIs(out["truncated"], False)
         self.assertEqual((out["ok"], out["name"], out["tail"], out["count"]),
@@ -67,7 +68,7 @@ class EventsTests(unittest.TestCase):
                              return_value=FakeEventsProc()) as popen:
             out = wrapper.session_events("demo", tail=5, role="sol")
         self.assertEqual(out["count"], 0)
-        self.assertEqual(popen.call_args.args[0][-2:], ["--tail", "5"])
+        self.assertEqual(popen.call_args.args[0][4:6], ["--tail", "5"])
 
     def test_role_mismatch_fetches_no_events(self):
         with patch.object(wrapper.subprocess, "run",
@@ -122,6 +123,35 @@ class EventsTests(unittest.TestCase):
             data, exceeded = wrapper._read_bounded(stream, 100, time.monotonic() + 5)
         self.assertTrue(exceeded)
         self.assertLessEqual(len(data), 101)
+
+
+    def test_producer_tail_byte_budget_oversized_log(self):
+        import tempfile
+        from pathlib import Path
+        from acp_session import tail_lines
+        rows = [json.dumps({"i": i, "pad": "a" * 50}) + "\n" for i in range(20)]
+        huge = json.dumps({"i": "huge", "pad": "b" * 100000}) + "\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "events.jsonl"
+            path.write_text("".join(rows[:10]) + huge + "".join(rows[10:]))
+            kept, truncated = tail_lines(path, 100, chunk=1024, max_bytes=500)
+            self.assertTrue(truncated)
+            self.assertLessEqual(sum(len(r.encode()) for r in kept), 500)
+            self.assertTrue(all(json.loads(r)["i"] >= 10 for r in kept))
+            self.assertEqual(json.loads(kept[-1])["i"], 19)
+            # No budget: legacy behaviour unchanged.
+            self.assertEqual(len(tail_lines(path, 3, chunk=1024)), 3)
+
+    def test_serialized_redaction_expansion_capped(self):
+        row = {"items": [{"token": "x"} for _ in range(50)]}
+        data = (json.dumps(row) + "\n").encode() * 5
+        with patch.object(wrapper, "EVENTS_MAX_BYTES", 2000), \
+                patch.object(wrapper.subprocess, "Popen",
+                             return_value=FakeEventsProc(data)):
+            out = wrapper.session_events("demo")
+        self.assertIs(out["truncated"], True)
+        self.assertLessEqual(len(json.dumps(out["events"]).encode()), 2000)
+        self.assertNotIn('"x"', json.dumps(out["events"]))
 
 
 class PermissionTests(unittest.TestCase):
