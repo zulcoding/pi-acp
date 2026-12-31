@@ -115,7 +115,7 @@ python3 pi_subagent.py resume myproj-sol-1   # lane-verified resume of the close
 ```bash
 python3 pi_subagent.py events myproj-sol-1 --tail 50   # default --tail 100
 python3 pi_subagent.py status myproj-sol-1             # pending_permissions carry request_id + decision_tokens (sensitive)
-python3 pi_subagent.py permission myproj-sol-1 --request-id ID --token=TOKEN --decision approve
+printf '%s' "$TOKEN" | python3 pi_subagent.py permission myproj-sol-1 --request-id ID --token-stdin --decision approve
 ```
 
 `events` reads a bounded, re-redacted tail of the session event log
@@ -129,6 +129,13 @@ your decision from `status` `pending_permissions[].decision_tokens`
 (`approve`/`deny` keys; status output is sensitive, do not log it). The
 single-use token binds the decision to that exact request, and approving
 can authorize writes, so it is a monitor decision, never automatic.
+Prefer `--token-stdin` (one line on stdin, also on raw
+`acp_session.py permission`): `--token=<token>` puts the token in argv,
+visible to other users via `ps`/`/proc/*/cmdline` on a shared host and
+kept in shell history. The wrapper always forwards the token to the raw
+CLI on stdin, never in the child's argv; `--token` remains for
+compatibility. Empty, multi-line, whitespace-bearing, or oversized
+stdin tokens fail closed without echoing the input.
 Both accept `--role sol|astra` as a guard against the wrong session
 name; that checks the reported role only, not lane verification —
 `send` still re-verifies fail-closed.
@@ -287,8 +294,10 @@ fork is closed.
   refuses `--permission allow`, which auto-approves eligible requests.
   `deny` (the default) automatically denies requests. `ask` lets a
   monitor approve or deny requests with single-use tokens (timeout denies),
-  so it can authorize writes and is not read-only. Use `--token=<token>`
-  with `acp_session.py permission` so a leading `-` is parsed as part of the token.
+  so it can authorize writes and is not read-only. Prefer `--token-stdin`
+  so the token stays out of argv (`ps`/`/proc/*/cmdline`, shell history);
+  if you must use `--token=<token>`, the equals form keeps a leading `-`
+  parsed as part of the token.
 - **Permission modes are not a sandbox.** `deny`, `ask`, and `allow` only
   govern ACP `session/request_permission` requests the adapter sends.
 - **Permission scope** (`--permission-scope all|mutating`, default

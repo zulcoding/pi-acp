@@ -46,11 +46,14 @@ Rules:
   100, max 1000, 1 MiB byte budget, `truncated: true` when cut),
   re-redacted event-log tail; it sends nothing. Prefer it over raw
   `acp_session.py events`, which dumps the whole log by default.
-- `permission <name> --request-id ID --token=TOKEN
+- `permission <name> --request-id ID --token-stdin`
   --decision approve|deny [--role sol|astra]` answers one pending `ask`
   request with the decision-matching single-use token from `status`
   `pending_permissions[].decision_tokens` (status output is sensitive;
   do not log it).
+  Pipe the token on stdin (`--token-stdin`, one line) so it stays out of
+  argv (`ps`/`/proc/*/cmdline`, shell history); `--token=<token>` still works
+  but exposes it there. The wrapper forwards on stdin, never child argv.
   Approving can authorize writes: monitor decision only, never automatic.
   `--role` on `events`/`permission` checks the reported role only (wrong-
   name guard), not lane verification.
@@ -91,8 +94,8 @@ Rules:
   develop work in a scoped repo/worktree. `astra` refuses `allow`.
   `deny` (the default) auto-denies requests. `ask` lets a monitor approve
   or deny with single-use tokens (timeout denies) and is not read-only.
-  Use `--token=<token>` with `acp_session.py permission` so a leading `-`
-  is parsed as part of the token.
+  Prefer `--token-stdin`; else use `--token=<token>` with
+  `acp_session.py permission` so a leading `-` is parsed as part of the token.
 - `--permission-scope all|mutating` (default `all`) only affects `ask`.
   `mutating` auto-approves `read`, `search`, `fetch`, and `think`, and asks
   for `edit`, `delete`, `move`, `execute`, `other`, and unrecognized kinds
