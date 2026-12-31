@@ -232,6 +232,30 @@ reason, but no row for it. First-turn result retrieval is unchanged: a
 failed first-turn row still returns normally, with or without opt-in.
 Omitting `--max-resumes` or setting it to `0` adds no continuation metadata.
 
+### Undo by fork-seed
+
+```sh
+python3 pi_subagent.py undo myproj-sol-1 --to myproj-sol-2 --turns 1
+```
+
+The adapter cannot rewind Pi context, so undo forks: a new lane-verified
+session (same role/cwd) is seeded with the kept transcript minus the last
+`--turns` completed turns. Kept history is rebilled as input and the
+source session is left untouched. Use it after a provider rejects a
+message and poisons a session.
+
+By default the fork is spawned with permission `deny` (permission-denied
+reseed): mediated tool requests are refused whatever the source
+permission was; the guarantee extends only to the adapter's permission
+mediation, not to unmediated side effects. Kept history
+still reaches the fork's model as a seed turn (nonce-delimited JSON,
+framed as untrusted data, acknowledgement-only) and could influence
+later turns, so only undo history you trust. `--allow-active-reseed` is
+the explicit opt-in to inherit the source permission/scope instead;
+that is a best-effort active reseed, not an enforceable context-only
+import. The seed must complete with the exact acknowledgement or the
+fork is closed.
+
 ## Safety properties
 
 - **Fail-closed lanes.** Spawn and every send re-verify role, agent, exact
