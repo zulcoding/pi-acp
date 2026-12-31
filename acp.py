@@ -181,9 +181,11 @@ _PEM_COMPLETE = re.compile(
     r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----', re.S)
 # A delta can end mid-delimiter; hold that bounded suffix for the next delta.
 _PEM_PARTIAL_BEGIN = re.compile(
-    r'(?:-{1,4}|-----BEGIN [A-Z0-9 ]{0,24}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-{0,4})$')
+    r'(?:-{1,4}|-----B(?:E(?:G(?:I(?:N(?: [A-Z0-9 ]{0,24})?)?)?)?)?'
+    r'|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-{0,4})$')
 _PEM_PARTIAL_END = re.compile(
-    r'(?:-{1,4}|-----END [A-Z0-9 ]{0,24}|-----END [A-Z0-9 ]*PRIVATE KEY-{0,4})$')
+    r'(?:-{1,4}|-----E(?:N(?:D(?: [A-Z0-9 ]{0,24})?)?)?'
+    r'|-----END [A-Z0-9 ]*PRIVATE KEY-{0,4})$')
 # Segment floors stay low: valid signed JWTs can carry tiny claim sets
 # (payload "{}" is "e30"), so only exclude dotted noise like "eyJ1.2.3".
 # Header prefixes cover '{"', '{ "' and '{\n"' JSON spellings.

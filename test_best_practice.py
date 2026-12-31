@@ -136,6 +136,19 @@ class TestRedact(unittest.TestCase):
         out = buf.getvalue()
         self.assertNotIn('MARKERKEYSEVEN', out)
         self.assertIn('next turn text', out)
+        # Partition independence: same stream chunked at many sizes must
+        # never persist key material, and ordinary text survives.
+        stream = ('before\n-----BEGIN RSA PRIVATE KEY-----\nMARKERKEYEIGHT\n'
+                   '-----END RSA PRIVATE KEY-----\nafter')
+        for size in (1, 2, 3, 5, 7, 16, 64, 4096):
+            buf.truncate(0); buf.seek(0)
+            for i in range(0, len(stream), size):
+                c._emit('message', delta(stream[i:i + size]))
+            c.flush_events()
+            out = buf.getvalue()
+            self.assertNotIn('MARKERKEYEIGHT', out, f'chunk size {size}')
+            self.assertIn('before', out, f'chunk size {size}')
+            self.assertIn('after', out, f'chunk size {size}')
 class TestCiWorkflowHardening(unittest.TestCase):
     def test_actions_pinned_permissions_readonly_doctor_unmasked(self):
         workflow = (Path(__file__).resolve().parent / '.github' / 'workflows' / 'ci.yml').read_text(encoding='utf-8')
