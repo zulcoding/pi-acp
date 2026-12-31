@@ -213,6 +213,18 @@ class TestRedact(unittest.TestCase):
         self.assertEqual(''.join(r['data']['content']['text'] for r in rows
                                  if r['type'] == 'message'),
                          'state-of-the-art')
+        # Public certificate split across an intervening event round-trips.
+        buf.truncate(0); buf.seek(0)
+        c._emit('message', delta('-----BEGIN CERTIFICATE'))
+        c._emit('usage', {'sessionUpdate': 'usage_update', 'used': 5})
+        c._emit('message', delta('-----'))
+        c._emit('message', delta('\nPUBLICDATA\n-----END CERTIFICATE-----\n'))
+        c.flush_events()
+        rows = [json.loads(line) for line in buf.getvalue().splitlines()]
+        self.assertEqual(''.join(r['data']['content']['text'] for r in rows
+                                 if r['type'] == 'message'),
+                         '-----BEGIN CERTIFICATE-----\nPUBLICDATA\n'
+                         '-----END CERTIFICATE-----\n')
         buf.truncate(0); buf.seek(0)
         c._emit('message', delta('-----BEGIN PRIV'))
         c._emit('usage', {'sessionUpdate': 'usage_update', 'used': 2})

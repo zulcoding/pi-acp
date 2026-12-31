@@ -614,7 +614,7 @@ class ACPClient:
         # Preserve the emitted prefix only while the same fragment is
         # still pending (nothing else was produced). Once it is consumed
         # into output, a later identical suffix is distinct text.
-        pending_same = bool(state['tail']) and result in ('', emitted)
+        pending_same = bool(state['tail']) and result == ''
         if emitted and result.startswith(emitted):
             result = result[len(emitted):]
         state['emitted_len'] = len(emitted) if pending_same else 0
