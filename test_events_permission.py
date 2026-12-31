@@ -1,5 +1,7 @@
 """Offline tests for wrapper events/permission verbs (no prompt sent)."""
 import io
+import os
+import time
 import json
 import subprocess
 import sys
@@ -14,17 +16,43 @@ def proc(stdout="", code=0, stderr=""):
     return subprocess.CompletedProcess([], code, stdout, stderr)
 
 
+class FakeEventsProc:
+    """Real pipe stdout so the streaming byte cap is exercised for real."""
+
+    def __init__(self, data=b"", code=0, stderr=b"", stderr_file=None):
+        if stderr_file is not None and stderr:
+            stderr_file.write(stderr)
+        read_fd, write_fd = os.pipe()
+        os.write(write_fd, data)
+        os.close(write_fd)
+        self.stdout = os.fdopen(read_fd, "rb")
+        self.returncode = code
+        self._stderr = stderr
+        self.killed = False
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+    def kill(self):
+        self.killed = True
+        if self.returncode == 0:
+            self.returncode = -9
+
+
 class EventsTests(unittest.TestCase):
     def test_bounded_tail_parsed_and_redacted(self):
         rows = [{"type": "message", "data": {"text": "hi"}},
                 {"type": "tool_call", "data": {"token": "secret-marker",
                                                "api_key": "key-marker"}}]
         out_text = "\n".join(json.dumps(r) for r in rows) + "\n\n"
-        with patch.object(wrapper.subprocess, "run", return_value=proc(out_text)) as run:
+        fake = FakeEventsProc(out_text.encode())
+        with patch.object(wrapper.subprocess, "Popen", return_value=fake) as popen:
             out = wrapper.session_events("demo")
-        run.assert_called_once_with(
-            [sys.executable, str(wrapper.ACP), "events", "demo", "--tail", "100"],
-            capture_output=True, text=True, timeout=120)
+        args, kwargs = popen.call_args
+        self.assertEqual(args[0], [sys.executable, str(wrapper.ACP), "events", "demo",
+                                   "--tail", "100"])
+        self.assertEqual(kwargs["stdout"], subprocess.PIPE)
+        self.assertIs(out["truncated"], False)
         self.assertEqual((out["ok"], out["name"], out["tail"], out["count"]),
                          (True, "demo", 100, 2))
         self.assertEqual(out["events"][0], rows[0])
@@ -33,11 +61,13 @@ class EventsTests(unittest.TestCase):
         self.assertNotIn("key-marker", serialized)
 
     def test_explicit_tail_and_role_guard(self):
-        calls = [proc(json.dumps({"role": "sol"}) + "\n"), proc("")]
-        with patch.object(wrapper.subprocess, "run", side_effect=calls) as run:
+        with patch.object(wrapper.subprocess, "run",
+                          return_value=proc(json.dumps({"role": "sol"}) + "\n")), \
+                patch.object(wrapper.subprocess, "Popen",
+                             return_value=FakeEventsProc()) as popen:
             out = wrapper.session_events("demo", tail=5, role="sol")
         self.assertEqual(out["count"], 0)
-        self.assertEqual(run.call_args_list[1].args[0][-2:], ["--tail", "5"])
+        self.assertEqual(popen.call_args.args[0][-2:], ["--tail", "5"])
 
     def test_role_mismatch_fetches_no_events(self):
         with patch.object(wrapper.subprocess, "run",
@@ -50,22 +80,48 @@ class EventsTests(unittest.TestCase):
     def test_malformed_row_fails_closed_without_echo(self):
         for text in ("not-json secret-marker\n", '["secret-marker"]\n'):
             with self.subTest(text=text), \
-                    patch.object(wrapper.subprocess, "run", return_value=proc(text)), \
+                    patch.object(wrapper.subprocess, "Popen",
+                                 return_value=FakeEventsProc(text.encode())), \
                     self.assertRaises(wrapper.CallError) as caught:
                 wrapper.session_events("demo")
             self.assertNotIn("secret-marker", json.dumps(caught.exception.details))
 
     def test_invalid_tail_and_nonzero_exit(self):
-        for tail in (0, -1, True, "5"):
+        for tail in (0, -1, True, "5", wrapper.EVENTS_MAX_TAIL + 1):
             with self.subTest(tail=tail), self.assertRaises(wrapper.CallError):
                 wrapper.session_events("demo", tail=tail)
         error = {"error": "no such session", "error_class": "adapter_error"}
-        with patch.object(wrapper.subprocess, "run",
-                          return_value=proc("secret-marker\n", 1, json.dumps(error))), \
+        def fake_popen(*args, **kwargs):
+            return FakeEventsProc(b"secret-marker\n", 1, json.dumps(error).encode(),
+                                  kwargs["stderr"])
+        with patch.object(wrapper.subprocess, "Popen", side_effect=fake_popen), \
                 self.assertRaises(wrapper.CallError) as caught:
             wrapper.session_events("demo")
         self.assertEqual(caught.exception.details["error"], "no such session")
         self.assertNotIn("secret-marker", json.dumps(caught.exception.details))
+
+
+    def test_byte_budget_truncates_to_complete_lines(self):
+        line = json.dumps({"type": "x", "pad": "a" * 40}) + "\n"
+        data = (line * 10).encode()
+        fake = FakeEventsProc(data)
+        with patch.object(wrapper, "EVENTS_MAX_BYTES", 100), \
+                patch.object(wrapper.subprocess, "Popen", return_value=fake):
+            out = wrapper.session_events("demo", tail=1000)
+        self.assertIs(out["truncated"], True)
+        self.assertEqual(out["byte_budget"], 100)
+        self.assertTrue(fake.killed)
+        self.assertEqual(out["count"], 1)  # only complete lines within budget
+        self.assertEqual(out["events"][0]["pad"], "a" * 40)
+
+    def test_read_bounded_real_pipe(self):
+        read_fd, write_fd = os.pipe()
+        os.write(write_fd, b"x" * 5000)
+        os.close(write_fd)
+        with os.fdopen(read_fd, "rb") as stream:
+            data, exceeded = wrapper._read_bounded(stream, 100, time.monotonic() + 5)
+        self.assertTrue(exceeded)
+        self.assertLessEqual(len(data), 101)
 
 
 class PermissionTests(unittest.TestCase):
@@ -105,7 +161,8 @@ class PermissionTests(unittest.TestCase):
 
     def test_main_events_and_permission(self):
         with patch.object(sys, "argv", ["pi_subagent.py", "events", "demo", "--tail", "2"]), \
-                patch.object(wrapper.subprocess, "run", return_value=proc('{"type":"x"}\n')), \
+                patch.object(wrapper.subprocess, "Popen",
+                             return_value=FakeEventsProc(b'{"type":"x"}\n')), \
                 redirect_stdout(io.StringIO()) as stdout:
             wrapper.main()
         out = json.loads(stdout.getvalue())

@@ -114,15 +114,20 @@ python3 pi_subagent.py resume myproj-sol-1   # lane-verified resume of the close
 
 ```bash
 python3 pi_subagent.py events myproj-sol-1 --tail 50   # default --tail 100
-python3 pi_subagent.py status myproj-sol-1             # pending_permissions carry request_id + token
+python3 pi_subagent.py status myproj-sol-1             # pending_permissions carry request_id + decision_tokens (sensitive)
 python3 pi_subagent.py permission myproj-sol-1 --request-id ID --token=TOKEN --decision approve
 ```
 
 `events` reads a bounded, re-redacted tail of the session event log
 without sending a prompt (raw `acp_session.py events` dumps the whole
-log by default); malformed rows fail closed without echoing contents.
-`permission` answers one pending `ask` request: the single-use token
-from `status` binds the decision to that exact request, and approving
+log by default): `--tail` defaults to 100 and is capped at 1000, and
+output is capped at a 1 MiB streaming byte budget — over-budget reads
+return complete lines only with `truncated: true`. Malformed rows fail
+closed without echoing contents.
+`permission` answers one pending `ask` request: pick the token matching
+your decision from `status` `pending_permissions[].decision_tokens`
+(`approve`/`deny` keys; status output is sensitive, do not log it). The
+single-use token binds the decision to that exact request, and approving
 can authorize writes, so it is a monitor decision, never automatic.
 Both accept `--role sol|astra` as a guard against the wrong session
 name; that checks the reported role only, not lane verification —

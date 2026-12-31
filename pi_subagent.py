@@ -11,7 +11,10 @@ import json
 import os
 import re
 import secrets
+import select
 import shutil
+import tempfile
+import time
 import subprocess
 import sys
 from pathlib import Path
@@ -261,35 +264,82 @@ def require_reported_role(name, role):
                         error_class="lane_blocked")
 
 
+EVENTS_MAX_TAIL = 1000
+EVENTS_MAX_BYTES = 1_048_576  # 1 MiB stdout budget for one events read
+
+
+def _read_bounded(stream, budget, deadline):
+    """Read at most budget+1 bytes from a pipe; (data, exceeded).
+
+    Streaming cap, not post-capture truncation: the caller never holds
+    more than budget+chunk bytes however large the event log/rows are.
+    """
+    fd = stream.fileno()
+    data = b""
+    while len(data) <= budget:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        ready, _, _ = select.select([fd], [], [], remaining)
+        if not ready:
+            raise TimeoutError
+        chunk = os.read(fd, min(65536, budget + 1 - len(data)))
+        if not chunk:
+            return data, False
+        data += chunk
+    return data, True
+
+
 def session_events(name, tail=100, role=None):
     """Bounded, redacted event tail without sending a prompt.
 
     Raw `acp_session.py events` dumps the whole log by default; the
-    wrapper defaults to the last 100 events so a monitor/debug read
-    cannot flood its caller, and re-redacts each row even though the
-    daemon already redacts at write time. Malformed rows fail closed
+    wrapper caps count (default 100, max EVENTS_MAX_TAIL) and bytes
+    (EVENTS_MAX_BYTES, streaming read) so a monitor/debug read cannot
+    flood its caller, and re-redacts each row even though the daemon
+    already redacts at write time. Over-budget output is truncated to
+    complete lines with `truncated: true`; malformed rows fail closed
     without echoing their contents.
     """
-    if isinstance(tail, bool) or not isinstance(tail, int) or tail < 1:
-        raise CallError("events --tail must be a positive integer")
+    if isinstance(tail, bool) or not isinstance(tail, int) or not 1 <= tail <= EVENTS_MAX_TAIL:
+        raise CallError(f"events --tail must be an integer between 1 and {EVENTS_MAX_TAIL}")
     require_reported_role(name, role)
     try:
-        proc = subprocess.run(
-            [sys.executable, str(ACP), "events", name, "--tail", str(tail)],
-            capture_output=True, text=True, timeout=120,
-        )
-    except subprocess.TimeoutExpired:
-        raise CallError("ACP events subprocess timed out after 120s",
-                        status="subprocess_timeout", error_class="timeout") from None
+        with tempfile.TemporaryFile() as stderr_file:
+            proc = subprocess.Popen(
+                [sys.executable, str(ACP), "events", name, "--tail", str(tail)],
+                stdout=subprocess.PIPE, stderr=stderr_file, text=True,
+            )
+            try:
+                raw, truncated = _read_bounded(
+                    proc.stdout, EVENTS_MAX_BYTES, time.monotonic() + 120)
+                if truncated:
+                    proc.kill()
+                proc.wait(timeout=10)
+            except (TimeoutError, subprocess.TimeoutExpired):
+                proc.kill()
+                proc.wait()
+                raise CallError("ACP events subprocess timed out after 120s",
+                                status="subprocess_timeout", error_class="timeout") from None
+            except OSError:
+                proc.kill()
+                proc.wait()
+                raise
+            finally:
+                proc.stdout.close()
+            if proc.returncode and not truncated:
+                stderr_file.seek(0)
+                reported = last_json(stderr_file.read().decode("utf-8", "replace"))
+                details = reported if isinstance(reported, dict) and reported.get("error") else {}
+                raise CallError(details.get("error") or f"ACP events exited {proc.returncode}",
+                                error_class=details.get("error_class") or "adapter_error")
     except OSError as exc:
         raise CallError(f"could not run ACP events: {exc}") from None
-    if proc.returncode:
-        reported = last_json(proc.stderr)
-        details = reported if isinstance(reported, dict) and reported.get("error") else {}
-        raise CallError(details.get("error") or f"ACP events exited {proc.returncode}",
-                        error_class=details.get("error_class") or "adapter_error")
+    if truncated:
+        raw = raw[:EVENTS_MAX_BYTES]
+        raw = raw[:raw.rfind(b"\n") + 1]  # complete lines only
     events = []
-    for line in proc.stdout.splitlines():
+    for line in raw.decode("utf-8", "replace").splitlines():
         if not line.strip():
             continue
         try:
@@ -299,9 +349,9 @@ def session_events(name, tail=100, role=None):
         if not isinstance(row, dict):
             raise CallError("ACP events returned a malformed event row")
         events.append(redact_secrets(row))
-    return {"ok": True, "name": name, "tail": tail,
-            "count": len(events), "events": events}
-
+    return {"ok": True, "name": name, "tail": tail, "count": len(events),
+            "truncated": truncated, "byte_budget": EVENTS_MAX_BYTES,
+            "events": events}
 
 def decide_permission(name, request_id, token, decision, actor="local-cli", role=None):
     """Answer one pending `ask` permission request via the wrapper.
@@ -1152,7 +1202,7 @@ def main():
     p = sub.add_parser("events", help="read a bounded, redacted event tail without sending a prompt")
     p.add_argument("name")
     p.add_argument("--tail", type=positive, default=100,
-                   help="events to return (default 100; raw acp_session.py events is unbounded)")
+                   help="events to return (default 100, max 1000, 1 MiB byte budget; raw acp_session.py events is unbounded)")
     p.add_argument("--role", choices=ROLES, help="require the session to report this role")
 
     p = sub.add_parser("permission", help="approve/deny one pending ask permission request (single-use token)")

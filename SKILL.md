@@ -43,11 +43,14 @@ python3 $S resume <name>                 # lane-verified resume of a closed sess
 Rules:
 
 - `events <name> [--tail N] [--role sol|astra]` is a bounded (default
-  100), re-redacted event-log tail; it sends nothing. Prefer it over raw
+  100, max 1000, 1 MiB byte budget, `truncated: true` when cut),
+  re-redacted event-log tail; it sends nothing. Prefer it over raw
   `acp_session.py events`, which dumps the whole log by default.
 - `permission <name> --request-id ID --token=TOKEN
   --decision approve|deny [--role sol|astra]` answers one pending `ask`
-  request with its single-use token from `status` `pending_permissions`.
+  request with the decision-matching single-use token from `status`
+  `pending_permissions[].decision_tokens` (status output is sensitive;
+  do not log it).
   Approving can authorize writes: monitor decision only, never automatic.
   `--role` on `events`/`permission` checks the reported role only (wrong-
   name guard), not lane verification.
