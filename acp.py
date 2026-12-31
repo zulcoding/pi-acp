@@ -767,6 +767,9 @@ class ACPClient:
             self.__dict__.setdefault('_text_run_unsafe', False)
             self.__dict__.setdefault('_text_run_raw', bytearray())
             self.__dict__.setdefault('_credential_pending', set())
+            label_tail = getattr(self, '_credential_label_tail', None)
+            if label_tail is None:
+                label_tail = self._credential_label_tail = {}
             content = data.get('content') if isinstance(data, dict) else None
             text = (content.get('text') if kind in ('message', 'thought', 'user_message')
                     and isinstance(content, dict) and content.get('type') == 'text' else None)
@@ -798,11 +801,11 @@ class ACPClient:
                 text = self._scrub_pem_stream(text, kind)
             # Keep only a bounded suffix to recognize labels split across
             # deltas separated by non-text events.
-            prior = self._credential_label_tail.get(kind, '')
+            prior = label_tail.get(kind, '')
             combined = (prior + content['text'])[-256:]
             if _CREDENTIAL_TAIL.search(combined):
                 self._credential_pending.add(kind)
-            self._credential_label_tail[kind] = combined[-128:]
+            label_tail[kind] = combined[-128:]
             if kind in self._credential_pending and text.strip():
                 text = _CREDENTIAL_CONTINUATION.sub(_REDACTED, text, count=1)
             if self._text_overflow:
