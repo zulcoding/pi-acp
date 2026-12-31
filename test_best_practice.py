@@ -1,7 +1,7 @@
 import io, json, re, unittest
 from pathlib import Path
 
-from acp import redact_secrets, ACPClient
+from acp import redact_diagnostic, redact_secrets, ACPClient
 
 class TestRedact(unittest.TestCase):
     def test_secret_keys_redacted_nested(self):
@@ -19,6 +19,36 @@ class TestRedact(unittest.TestCase):
         line = buf.getvalue()
         self.assertNotIn('sekret', line)
         self.assertIn('[redacted]', line)
+    def test_url_userinfo_password_redacted(self):
+        for text, expected in (
+            ('connect postgres://svc:MARKERPASS@db.internal:5432/app failed',
+             'connect postgres://svc:[redacted]@db.internal:5432/app failed'),
+            ('GET https://user:MARKERPASS@host.example/x 401',
+             'GET https://user:[redacted]@host.example/x 401'),
+            # No password: userinfo and host:port stay readable.
+            ('GET https://user@host.example:8443/x', 'GET https://user@host.example:8443/x'),
+            ('GET https://host.example:8443/x', 'GET https://host.example:8443/x'),
+        ):
+            self.assertEqual(redact_diagnostic(text), expected)
+            self.assertEqual(redact_diagnostic(expected), expected)  # idempotent
+        out = redact_secrets({'error': 'redis://default:MARKERPASS@cache:6379/0 down'})
+        self.assertNotIn('MARKERPASS', out['error'])
+    def test_jwt_shape_redacted(self):
+        jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.MARKERsignaturepart'
+        self.assertEqual(redact_diagnostic(f'auth failed for {jwt} retry'),
+                         'auth failed for [redacted] retry')
+        # Short dotted tokens are not JWT-shaped; leave them readable.
+        self.assertEqual(redact_diagnostic('version eyJ1.2.3 noted'), 'version eyJ1.2.3 noted')
+    def test_pem_private_key_redacted(self):
+        pem = '-----BEGIN RSA PRIVATE KEY-----\nMARKERKEYMATERIAL\n-----END RSA PRIVATE KEY-----'
+        self.assertEqual(redact_diagnostic(f'load failed:\n{pem}\ndone'),
+                         'load failed:\n[redacted]\ndone')
+        # Truncated paste (no END): fail closed to end of text.
+        out = redact_diagnostic('key: -----BEGIN PRIVATE KEY-----\nMARKERKEYMATERIAL')
+        self.assertNotIn('MARKERKEYMATERIAL', out)
+        # Public certificate blocks are not secret.
+        cert = '-----BEGIN CERTIFICATE-----\nPUBLICDATA\n-----END CERTIFICATE-----'
+        self.assertEqual(redact_diagnostic(cert), cert)
 class TestCiWorkflowHardening(unittest.TestCase):
     def test_actions_pinned_permissions_readonly_doctor_unmasked(self):
         workflow = (Path(__file__).resolve().parent / '.github' / 'workflows' / 'ci.yml').read_text(encoding='utf-8')

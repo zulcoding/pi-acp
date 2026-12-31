@@ -163,9 +163,21 @@ def _redact_scalar(match):
     return f'{label}{quote}{_REDACTED}{quote}'
 
 
+# Unlabeled credential shapes that appear verbatim in adapter errors
+# (connection failures echo DSNs; auth failures echo JWTs / key material).
+# Labeled scrubbing above cannot see these, so match the shape itself.
+_PEM_PRIVATE_KEY = re.compile(
+    r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)', re.S)
+_URL_USERINFO = re.compile(r'(://[^/:@\s\'"]+):[^/@\s\'"]+(@)')
+_JWT = re.compile(r'\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])')
+
+
 def redact_diagnostic(text):
     """Scrub labeled credentials in untrusted errors before storing, printing or truncating."""
-    return _SECRET_VALUE.sub(_redact_scalar, _redact_headers(text))
+    text = _PEM_PRIVATE_KEY.sub(_REDACTED, text)
+    text = _SECRET_VALUE.sub(_redact_scalar, _redact_headers(text))
+    text = _URL_USERINFO.sub(rf'\1:{_REDACTED}\2', text)
+    return _JWT.sub(_REDACTED, text)
 
 
 def redact_secrets(obj):
