@@ -182,10 +182,10 @@ _PEM_COMPLETE = re.compile(
 # A delta can end mid-delimiter; hold that bounded suffix for the next delta.
 _PEM_PARTIAL_BEGIN = re.compile(
     r'(?<!-)(?:-{1,5}|-----B(?:E(?:G(?:I(?:N(?: [A-Z0-9 ]{0,24})?)?)?)?)?'
-    r'|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-{0,4})$')
+    r'|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-{0,4})\Z')
 _PEM_PARTIAL_END = re.compile(
     r'(?<!-)(?:-{1,5}|-----E(?:N(?:D(?: [A-Z0-9 ]{0,24})?)?)?'
-    r'|-----END [A-Z0-9 ]*PRIVATE KEY-{0,4})$')
+    r'|-----END [A-Z0-9 ]*PRIVATE KEY-{0,4})\Z')
 # Segment floors stay low: valid signed JWTs can carry tiny claim sets
 # (payload "{}" is "e30"), so only exclude dotted noise like "eyJ1.2.3".
 # Header prefixes cover '{"', '{ "' and '{\n"' JSON spellings.
@@ -581,38 +581,38 @@ class ACPClient:
     def flush_events(self):
         with self.event_lock:
             self._flush_coalesce_locked()
-            # Turn boundary: release any held delimiter fragment and reset
-            # PEM state, so a truncated/split block cannot suppress the
-            # next turn's diagnostics.
-            tail = getattr(self, '_pem_tail', '')
-            self._pem_tail = ''
-            if tail and not getattr(self, '_pem_open', False):
-                kind, data = self._pem_tail_frame
-                data['content']['text'] = tail
-                self._emit_locked(kind, data)
-            self._pem_open = False
+            # Turn boundary: release held delimiter fragments (per stream
+            # kind, bounded tail only) and reset PEM state, so a truncated
+            # or split block cannot suppress the next turn's diagnostics.
+            for kind, state in getattr(self, '_pem_state', {}).items():
+                if state['tail'] and not state['open']:
+                    self._emit_locked(kind, {'content': {'type': 'text',
+                                                          'text': state['tail']}})
+            self._pem_state = {}
 
-    def _scrub_pem_stream(self, text, kind, data):
+    def _scrub_pem_stream(self, text, kind):
         """Track PEM private-key blocks across message/thought deltas.
 
         Frames are split/coalesced at 8 KiB before per-frame redaction, so
         a key block can span frames: pure key-material continuation frames
         carry no marker. Redact complete blocks before splitting, drop
         continuation while a block is open, and hold a bounded suffix that
-        may be a delimiter split across deltas.
+        may be a delimiter split across deltas. State is per stream kind:
+        interleaved thought updates must not consume a message delimiter.
+        Only the bounded tail string is retained, never the source payload.
         """
-        import copy
-        text = getattr(self, '_pem_tail', '') + text
-        self._pem_tail = ''
-        if getattr(self, '_pem_open', False):
+        state = self.__dict__.setdefault('_pem_state', {}).setdefault(
+            kind, {'open': False, 'tail': ''})
+        text = state['tail'] + text
+        state['tail'] = ''
+        if state['open']:
             end = _PEM_END.search(text)
             if end is None:
                 partial = _PEM_PARTIAL_END.search(text)
                 if partial:
-                    self._pem_tail = partial[0]
-                    self._pem_tail_frame = (kind, copy.deepcopy(data))
+                    state['tail'] = partial[0]
                 return ''  # BEGIN delta already emitted the [redacted] marker
-            self._pem_open = False
+            state['open'] = False
             text = _REDACTED + text[end.end():]
         # Complete blocks first: a block inside one oversize delta must not
         # reach frame splitting, where its middle frame has no delimiter.
@@ -621,17 +621,15 @@ class ACPClient:
             text = _PEM_ORPHAN_END.sub(_REDACTED, text)
         begin = _PEM_BEGIN.search(text)
         if begin is not None:
-            self._pem_open = True
+            state['open'] = True
             # The same delta may already end mid-END-delimiter.
             partial = _PEM_PARTIAL_END.search(text, begin.end())
             if partial:
-                self._pem_tail = partial[0]
-                self._pem_tail_frame = (kind, copy.deepcopy(data))
+                state['tail'] = partial[0]
             return text[:begin.start()] + _REDACTED
         partial = _PEM_PARTIAL_BEGIN.search(text)
         if partial:
-            self._pem_tail = partial[0]
-            self._pem_tail_frame = (kind, copy.deepcopy(data))
+            state['tail'] = partial[0]
             text = text[:partial.start()]
         return text
 
@@ -649,7 +647,7 @@ class ACPClient:
                 self._flush_coalesce_locked()
                 self._emit_locked(kind, data)
                 return
-            text = self._scrub_pem_stream(text, kind, data)
+            text = self._scrub_pem_stream(text, kind)
             # Split oversize deltas at codepoint boundaries so no buffered
             # frame ever exceeds the byte bound; order/reassembly preserved.
             pieces = []

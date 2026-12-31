@@ -101,7 +101,8 @@ class TestRedact(unittest.TestCase):
         # Complete block inside one oversize delta: middle frame must not
         # carry pure key material.
         buf.truncate(0); buf.seek(0)
-        big = '-----BEGIN PRIVATE KEY-----\n' + 'MARKERKEYFOUR' + 'A' * 20000 + '\n-----END PRIVATE KEY-----\ndone'
+        big = ('-----BEGIN PRIVATE KEY-----\n' + 'A' * 9000 + 'MARKERKEYFOUR'
+               + 'A' * 9000 + '\n-----END PRIVATE KEY-----\ndone')
         c._emit('message', delta(big))
         c.flush_events()
         out = buf.getvalue()
@@ -149,6 +150,34 @@ class TestRedact(unittest.TestCase):
             self.assertNotIn('MARKERKEYEIGHT', out, f'chunk size {size}')
             self.assertIn('before', out, f'chunk size {size}')
             self.assertIn('after', out, f'chunk size {size}')
+        # Interleaved thought must not consume a message delimiter carry.
+        buf.truncate(0); buf.seek(0)
+        c._emit('message', delta('-----BEGIN PRIV'))
+        c._emit('thought', delta('checking'))
+        c._emit('message', delta('ATE KEY-----\nMARKERKEYNINE\n'))
+        c._emit('message', delta('-----END PRIVATE KEY-----\ndone'))
+        c.flush_events()
+        out = buf.getvalue()
+        self.assertNotIn('MARKERKEYNINE', out)
+        self.assertIn('checking', out)
+        self.assertIn('done', out)
+        # Ordinary Markdown: held hyphens keep their newline and kind.
+        buf.truncate(0); buf.seek(0)
+        c._emit('message', delta('Summary\n---\n'))
+        c._emit('message', delta('First line'))
+        c.flush_events()
+        texts = [json.loads(line)['data']['content']['text']
+                 for line in buf.getvalue().splitlines()]
+        self.assertEqual(''.join(texts), 'Summary\n---\nFirst line')
+        buf.truncate(0); buf.seek(0)
+        c._emit('message', delta('pre-'))
+        c._emit('thought', delta('checking'))
+        c._emit('message', delta('flight'))
+        c.flush_events()
+        rows = [(json.loads(line)['type'], json.loads(line)['data']['content']['text'])
+                for line in buf.getvalue().splitlines()]
+        self.assertEqual(''.join(t for k, t in rows if k == 'message'), 'pre-flight')
+        self.assertEqual(''.join(t for k, t in rows if k == 'thought'), 'checking')
 class TestCiWorkflowHardening(unittest.TestCase):
     def test_actions_pinned_permissions_readonly_doctor_unmasked(self):
         workflow = (Path(__file__).resolve().parent / '.github' / 'workflows' / 'ci.yml').read_text(encoding='utf-8')
