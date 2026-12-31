@@ -6,9 +6,11 @@ import json
 import subprocess
 import sys
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import acp_session
 import pi_subagent as wrapper
 
 
@@ -183,7 +185,7 @@ class EventsTests(unittest.TestCase):
 
 
 class PermissionTests(unittest.TestCase):
-    def test_decision_uses_token_equals_form_and_strips_token(self):
+    def test_decision_forwards_token_on_stdin_not_argv_and_strips_token(self):
         reply = {"status": "permission_approve", "request_id": "r1",
                  "token": "secret-marker", "schema_version": 1}
         with patch.object(wrapper.subprocess, "run",
@@ -191,9 +193,10 @@ class PermissionTests(unittest.TestCase):
             out = wrapper.decide_permission("demo", "r1", "-leading", "approve")
         run.assert_called_once_with(
             [sys.executable, str(wrapper.ACP), "permission", "demo",
-             "--request-id", "r1", "--token=-leading", "--decision", "approve",
+             "--request-id", "r1", "--token-stdin", "--decision", "approve",
              "--actor", "local-cli"],
-            capture_output=True, text=True, timeout=120)
+            capture_output=True, text=True, timeout=120, input="-leading\n")
+        self.assertNotIn("-leading", " ".join(run.call_args.args[0]))
         self.assertEqual(out["status"], "permission_approve")
         self.assertNotIn("secret-marker", json.dumps(out))
         self.assertNotIn("token", out)
@@ -237,6 +240,94 @@ class PermissionTests(unittest.TestCase):
         out = json.loads(stdout.getvalue())
         self.assertEqual((out["ok"], out["decision"], out["status"]),
                          (True, "deny", "permission_deny"))
+
+
+class TokenStdinTests(unittest.TestCase):
+    def test_wrapper_main_token_stdin_keeps_token_out_of_argv(self):
+        reply = {"status": "permission_approve", "request_id": "r1"}
+        argv = ["pi_subagent.py", "permission", "demo", "--request-id", "r1",
+                "--token-stdin", "--decision", "approve"]
+        with patch.object(sys, "argv", argv), \
+                patch.object(sys, "stdin", io.StringIO("secret-marker\n")), \
+                patch.object(wrapper.subprocess, "run",
+                             return_value=proc(json.dumps(reply) + "\n")) as run, \
+                redirect_stdout(io.StringIO()) as stdout:
+            wrapper.main()
+        child_argv = run.call_args.args[0]
+        self.assertIn("--token-stdin", child_argv)
+        self.assertNotIn("secret-marker", " ".join(child_argv))
+        self.assertEqual(run.call_args.kwargs["input"], "secret-marker\n")
+        self.assertNotIn("secret-marker", stdout.getvalue())
+
+    def test_wrapper_token_sources_are_exclusive_and_required(self):
+        base = ["pi_subagent.py", "permission", "demo", "--request-id", "r1",
+                "--decision", "deny"]
+        for extra in ([], ["--token=x", "--token-stdin"]):
+            with self.subTest(extra=extra), \
+                    patch.object(sys, "argv", base + extra), \
+                    redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit) as caught:
+                wrapper.main()
+            self.assertEqual(caught.exception.code, 2)
+
+    def test_bad_stdin_token_fails_closed_without_echo_or_daemon_call(self):
+        argv = ["pi_subagent.py", "permission", "demo", "--request-id", "r1",
+                "--token-stdin", "--decision", "deny"]
+        for text in ("", "\n", "two words\n", "line1\nline2\n",
+                     "x" * 2000 + "\n"):
+            with self.subTest(text=text[:12]), \
+                    patch.object(sys, "argv", argv), \
+                    patch.object(sys, "stdin", io.StringIO(text)), \
+                    patch.object(wrapper.subprocess, "run") as run, \
+                    self.assertRaises(wrapper.CallError) as caught:
+                wrapper.main()
+            run.assert_not_called()
+            self.assertNotIn("line1", json.dumps(caught.exception.details))
+
+    def test_whitespace_token_via_api_never_calls_daemon(self):
+        with patch.object(wrapper.subprocess, "run") as run, \
+                self.assertRaises(wrapper.CallError):
+            wrapper.decide_permission("demo", "r1", "a b", "deny")
+        run.assert_not_called()
+
+    def test_raw_dispatch_token_stdin_and_argv_compat(self):
+        for token_stdin, stdin_text in ((True, "secret-marker\r\n"),
+                                        (False, "")):
+            args = SimpleNamespace(cmd="permission", name="demo",
+                                   request_id="r1", decision="approve",
+                                   actor="local-cli",
+                                   token=None if token_stdin else "argv-marker",
+                                   token_stdin=token_stdin)
+            with self.subTest(token_stdin=token_stdin), \
+                    patch.object(sys, "stdin", io.StringIO(stdin_text)), \
+                    patch.object(acp_session, "control",
+                                 return_value={"status": "ok"}) as control, \
+                    redirect_stdout(io.StringIO()):
+                self.assertEqual(acp_session.dispatch(args), 0)
+            sent = control.call_args.kwargs["token"]
+            self.assertEqual(sent, "secret-marker" if token_stdin else "argv-marker")
+
+    def test_raw_bad_stdin_token_never_reaches_control(self):
+        args = SimpleNamespace(cmd="permission", name="demo", request_id="r1",
+                               decision="deny", actor="local-cli", token=None,
+                               token_stdin=True)
+        with patch.object(sys, "stdin", io.StringIO("  \n")), \
+                patch.object(acp_session, "control") as control, \
+                self.assertRaises(ValueError):
+            acp_session.dispatch(args)
+        control.assert_not_called()
+
+    def test_read_permission_token_bounds(self):
+        self.assertEqual(acp_session.read_permission_token(io.StringIO("abc")),
+                         "abc")
+        self.assertEqual(
+            acp_session.read_permission_token(io.StringIO("-dash\n")), "-dash")
+        self.assertEqual(
+            acp_session.read_permission_token(io.StringIO("x" * 1024 + "\n")),
+            "x" * 1024)
+        for text in ("", "a b", "a\tb", "x" * 1025, "abc\n\n", "abc\r\n\r\n"):
+            with self.subTest(text=text[:8]), self.assertRaises(ValueError):
+                acp_session.read_permission_token(io.StringIO(text))
 
 
 if __name__ == "__main__":

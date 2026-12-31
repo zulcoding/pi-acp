@@ -100,6 +100,7 @@ class TestSkillDocumentation(unittest.TestCase):
         self.assertIn('run --close', readme)
 
     def test_permission_token_preserves_leading_dash(self):
+        self.assertIn('--token-stdin', self.skill)
         self.assertRegex(
             self.skill,
             r'--token=<token> with acp_session\.py permission\b[^.]*'

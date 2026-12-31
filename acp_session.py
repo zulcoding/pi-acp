@@ -1256,6 +1256,29 @@ def start_options(a):
                                    thought_level_requested=thought))
 
 
+def read_permission_token(stream=None):
+    """Read one single-use permission token from stdin, bounded.
+
+    Keeps the token out of argv (visible in ps / /proc/*/cmdline to
+    other users on a shared host, and in shell history). Exactly one
+    non-empty line, no whitespace; anything else fails closed without
+    echoing the input.
+    """
+    stream = sys.stdin if stream is None else stream
+    if getattr(stream, 'isatty', None) is not None and stream.isatty():
+        raise ValueError('permission token from stdin must be piped, not typed')
+    text = stream.read(1027)
+    if text.endswith('\r\n'):
+        text = text[:-2]
+    elif text.endswith(('\n', '\r')):
+        text = text[:-1]
+    if len(text) > 1024:
+        raise ValueError('permission token from stdin is too long')
+    if not text or any(ch.isspace() for ch in text):
+        raise ValueError('permission token from stdin must be one non-empty line')
+    return text
+
+
 def main():
     # Internal entry point is intentionally omitted from public argparse help.
     if sys.argv[1:2] == ['_daemon']:
@@ -1307,7 +1330,10 @@ def main():
     perm = sub.add_parser('permission')
     perm.add_argument('name')
     perm.add_argument('--request-id', required=True)
-    perm.add_argument('--token', required=True, help='single-use decision token from live status')
+    token_src = perm.add_mutually_exclusive_group(required=True)
+    token_src.add_argument('--token', help='single-use decision token from live status (argv: visible in ps/history; prefer --token-stdin)')
+    token_src.add_argument('--token-stdin', action='store_true',
+                           help='read the single-use token from stdin (one line), keeping it out of argv')
     perm.add_argument('--decision', choices=('approve', 'deny'), required=True)
     perm.add_argument('--actor', default='local-cli')
     for parser_ in (send,):
@@ -1422,8 +1448,9 @@ def dispatch(a):
                 print(json.dumps(result))
                 return 1
         elif a.cmd == 'permission':
+            token = read_permission_token() if getattr(a, 'token_stdin', False) else a.token
             result = control(path, action='permission', request_id=a.request_id,
-                             decision=a.decision, actor=a.actor, token=a.token)
+                             decision=a.decision, actor=a.actor, token=token)
         else:
             result = control(path, action='cancel' if a.cmd == 'interrupt' else a.cmd,
                              actor=getattr(a, 'actor', 'local-cli'), turn_id=getattr(a, 'turn', None))

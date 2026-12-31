@@ -26,8 +26,8 @@ _dont_write_bytecode = sys.dont_write_bytecode
 try:
     sys.dont_write_bytecode = True
     from acp import SAME_SESSION_PROOFS, redact_diagnostic, redact_secrets
-    from acp_session import (inspect_transcript, send_wait_limit, session_dir,
-                             validate_private_dir)
+    from acp_session import (inspect_transcript, read_permission_token,
+                             send_wait_limit, session_dir, validate_private_dir)
 finally:
     sys.dont_write_bytecode = _dont_write_bytecode
 
@@ -122,11 +122,13 @@ def last_json(text):
         return None
 
 
-def _call_json(*args, timeout):
+def _call_json(*args, timeout, input_text=None):
+    # input_text goes to the child's stdin, never argv (permission token).
+    extra = {} if input_text is None else {"input": input_text}
     try:
         proc = subprocess.run(
             [sys.executable, str(ACP), *args],
-            capture_output=True, text=True, timeout=timeout,
+            capture_output=True, text=True, timeout=timeout, **extra,
         )
     except subprocess.TimeoutExpired:
         raise CallError(f"ACP {args[0]} subprocess timed out after {timeout}s", status="subprocess_timeout",
@@ -160,8 +162,8 @@ def _call_json(*args, timeout):
     return result
 
 
-def call(*args, timeout=120):
-    result = _call_json(*args, timeout=timeout)
+def call(*args, timeout=120, input_text=None):
+    result = _call_json(*args, timeout=timeout, input_text=input_text)
     if not isinstance(result, dict):
         raise CallError(f"ACP {args[0]} returned no valid JSON response")
     return result
@@ -383,8 +385,11 @@ def decide_permission(name, request_id, token, decision, actor="local-cli", role
     """Answer one pending `ask` permission request via the wrapper.
 
     The single-use token still binds the decision to that exact request
-    in the daemon; the wrapper adds the optional reported-role guard and
-    the equals form so a token starting with `-` parses as a value.
+    in the daemon; the wrapper adds the optional reported-role guard.
+    The token is forwarded to the raw CLI on stdin (`--token-stdin`),
+    never in the child's argv, so it does not show in ps//proc cmdline;
+    prefer `--token-stdin` on this wrapper too, since `--token=<value>`
+    still exposes it in this process's own argv and shell history.
     Approving can authorize writes -- it is a monitor decision, never
     automatic, and the review lane's spawn-time blocks are unchanged.
     """
@@ -393,9 +398,12 @@ def decide_permission(name, request_id, token, decision, actor="local-cli", role
     for label, value in (("request-id", request_id), ("token", token), ("actor", actor)):
         if not isinstance(value, str) or not value:
             raise CallError(f"permission --{label} must be a non-empty string")
+    if any(ch.isspace() for ch in token):
+        raise CallError("permission --token must not contain whitespace")
     require_reported_role(name, role)
     result = call("permission", name, "--request-id", request_id,
-                  f"--token={token}", "--decision", decision, "--actor", actor)
+                  "--token-stdin", "--decision", decision, "--actor", actor,
+                  input_text=token + "\n")
     result = redact_secrets({k: v for k, v in result.items() if k != "token"})
     return {"ok": True, "name": name, "decision": decision, **result}
 
@@ -1234,7 +1242,10 @@ def main():
     p = sub.add_parser("permission", help="approve/deny one pending ask permission request (single-use token)")
     p.add_argument("name")
     p.add_argument("--request-id", required=True)
-    p.add_argument("--token", required=True, help="single-use token from status pending_permissions; equals form keeps a leading dash in the value")
+    token_src = p.add_mutually_exclusive_group(required=True)
+    token_src.add_argument("--token", help="single-use token from status pending_permissions; equals form keeps a leading dash in the value (argv: visible in ps/history; prefer --token-stdin)")
+    token_src.add_argument("--token-stdin", action="store_true",
+                           help="read the single-use token from stdin (one line), keeping it out of argv")
     p.add_argument("--decision", choices=("approve", "deny"), required=True)
     p.add_argument("--actor", default="local-cli")
     p.add_argument("--role", choices=ROLES, help="require the session to report this role")
@@ -1273,7 +1284,13 @@ def main():
     elif a.cmd == "events":
         out = session_events(a.name, a.tail, a.role)
     elif a.cmd == "permission":
-        out = decide_permission(a.name, a.request_id, a.token, a.decision, a.actor, a.role)
+        token = a.token
+        if a.token_stdin:
+            try:
+                token = read_permission_token()
+            except ValueError as exc:
+                raise CallError(str(exc)) from None
+        out = decide_permission(a.name, a.request_id, token, a.decision, a.actor, a.role)
     elif a.cmd == "list":
         out = list_sessions(a.role)
     elif a.cmd == "resume":
