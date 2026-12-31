@@ -243,6 +243,76 @@ class Coalesce(unittest.TestCase):
                                     self.assertTrue(all(row['data']['content']['text'] == 'ordinary text'
                                                         for row in rows[1:-1:2]))
 
+    def test_value_first_header_record_split_by_an_intervening_event(self):
+        streams = ('agent_message_chunk', 'agent_thought_chunk', 'user_message_chunk')
+        events = ('message', 'thought', 'user_message')
+        record = json.dumps({'value': 'Basic fixture-record-A', 'name': 'Authorization'})
+        split = record.index('oriz')
+        for i, stream in enumerate(streams):
+            other = (i + 1) % len(streams)
+            for separator in ('plan', 'usage_update', streams[other]):
+                with self.subTest(stream=stream, separator=separator):
+                    c, out = client()
+
+                    def update(kind, **data):
+                        c._handle_notification(dict(method='session/update', params=dict(
+                            sessionId='s1', update=dict(sessionUpdate=kind, **data))))
+
+                    def delta(kind, text):
+                        update(kind, content=dict(type='text', text=text))
+
+                    delta(stream, record[:split])
+                    if separator == 'plan':
+                        update('plan', entries=[])
+                        separator_event = 'plan'
+                    elif separator == 'usage_update':
+                        update('usage_update', used=1, size=272000)
+                        separator_event = 'usage'
+                    else:
+                        delta(separator, 'ordinary text')
+                        separator_event = events[other]
+                    self.assertNotIn('fixture-record-A', out.getvalue())
+
+                    delta(stream, record[split:])
+                    c.flush_events()
+                    delta(stream, 'safe next turn')
+                    c.flush_events()
+                    self.assertNotIn('fixture-record-A', out.getvalue())
+                    rows = list(map(json.loads, out.getvalue().splitlines()))
+                    self.assertEqual([row['type'] for row in rows],
+                                     [events[i], separator_event, events[i], events[i]])
+                    for row in (rows[0], rows[2]):
+                        self.assertEqual(row['data']['content']['text'], '[redacted]')
+                    if separator == streams[other]:
+                        self.assertEqual(rows[1]['data']['content']['text'], 'ordinary text')
+                    self.assertEqual(rows[-1]['data']['content']['text'], 'safe next turn')
+
+    def test_long_value_first_header_fragments_remain_masked_across_events(self):
+        c, out = client()
+        for text in ('{"value":"Basic fixture-first',
+                     'x' * COALESCE_MAX_BYTES + 'fixture-middle',
+                     'fixture-tail","name":"Authoriz', 'ation"}'):
+            c._emit('message', dict(content=dict(type='text', text=text)))
+            c._emit('usage', dict(used=1))
+        c.flush_events()
+        rows = list(map(json.loads, out.getvalue().splitlines()))
+        self.assertEqual([row['type'] for row in rows], ['message', 'usage'] * 4)
+        self.assertTrue(all(row['data']['content']['text'] == '[redacted]' for row in rows[::2]))
+        self.assertNotIn('fixture-', out.getvalue())
+
+    def test_completed_nonsensitive_record_is_kept_at_intervening_event(self):
+        c, out = client()
+        record = json.dumps({'value': 'text/html', 'name': 'Accept'})
+        for text in (record[:10], record[10:]):
+            c._emit('message', dict(content=dict(type='text', text=text)))
+        c._emit('plan', dict(entries=[]))
+        c._emit('message', dict(content=dict(type='text', text='ordinary text')))
+        c.flush_events()
+        rows = list(map(json.loads, out.getvalue().splitlines()))
+        self.assertEqual([row['type'] for row in rows], ['message', 'plan', 'message'])
+        self.assertEqual(rows[0]['data']['content']['text'], record)
+        self.assertEqual(rows[2]['data']['content']['text'], 'ordinary text')
+
     def test_credential_value_across_intervening_events_is_redacted(self):
         for kind in ('message', 'thought', 'user_message'):
             with self.subTest(kind=kind):

@@ -80,6 +80,30 @@ def _header_value_end(text, start, quote_slashes, pair_open):
     return len(text)
 
 
+# Tuples can hold raw headers too. Don't treat ordinary parentheses in
+# prose as a structured prefix, but allow a tuple split after the opener.
+_TUPLE_PREFIX = re.compile(r'''\s*(?:\\*["']|[\[({]|$)''')
+
+
+def _has_open_header_structure(text):
+    """An unfinished object or array can contain a value before its header name."""
+    delimiters, quote = [], None
+    for token in _STRUCTURAL.finditer(text):
+        part = token[0]
+        if quote is not None:
+            if part == quote:
+                quote = None
+        elif part in _CLOSE_DELIMITER:
+            if part != '(' or delimiters or _TUPLE_PREFIX.match(text, token.end()):
+                delimiters.append(_CLOSE_DELIMITER[part])
+        elif delimiters:
+            if part[-1] in ('"', "'", '`'):
+                quote = part  # preserve the escape depth of JSON embedded in diagnostics
+            elif part == delimiters[-1]:
+                delimiters.pop()
+    return bool(delimiters)
+
+
 def _redact_header_records(text):
     parts, pos = [], 0
     while record := _SECRET_RECORD.search(text, pos):
@@ -698,7 +722,7 @@ class ACPClient:
             self._text_frames.append(self._coalesce[0])
         self._coalesce = None
 
-    def _flush_text_run_locked(self):
+    def _flush_text_run_locked(self, *, interrupted=False):
         kind = self._text_run_kind
         self._stage_text_frame_locked()
         frames, overflow = self._text_frames, self._text_overflow
@@ -706,12 +730,22 @@ class ACPClient:
         self._text_frames = []
         unsafe, self._text_run_unsafe = self._text_run_unsafe, False
         raw, self._text_run_raw = self._text_run_raw, bytearray()
+        original = raw.decode() if interrupted and raw else None
+        if interrupted and (overflow or (original and _has_open_header_structure(original))):
+            # A later delta can identify an earlier value as a credential.
+            # We can't emit the unfinished structure and retract it later,
+            # or delay the intervening event (e.g. a permission request).
+            unsafe = True
+            self._credential_pending.add(kind)
+            self._credential_label_tail.pop(kind, None)
+            getattr(self, '_pem_state', {}).pop(kind, None)  # don't release a raw tail
         if overflow:
             self._emit_locked(kind, dict(content=dict(type='text', text=_REDACTED)))
         elif frames:
             joined = ''.join(frame['content']['text'] for frame in frames)
             if not unsafe and joined.encode() != raw:
-                original = raw.decode()
+                if original is None:
+                    original = raw.decode()
                 # Continuation masking can remove part of a split label.
                 # PEM is already handled by the streaming scrubber below.
                 unsafe = _redact_non_pem(original) != original
@@ -810,10 +844,10 @@ class ACPClient:
                     and isinstance(content, dict) and content.get('type') == 'text' else None)
             previous_kind = self._text_run_kind
             if not isinstance(text, str):
-                self._flush_text_run_locked()
+                self._flush_text_run_locked(interrupted=True)
                 self._release_pem_tails_locked()
             elif kind != previous_kind:
-                self._flush_text_run_locked()
+                self._flush_text_run_locked(interrupted=True)
                 if previous_kind in ('message', 'thought'):
                     self._release_pem_tails_locked(except_kind=kind if kind in ('message', 'thought') else None)
             if not isinstance(text, str):
