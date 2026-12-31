@@ -582,19 +582,37 @@ class ACPClient:
             self._coalesce = None
             self._emit_locked(kind, data)
 
+    def _release_pem_tails_locked(self):
+        # Emit held fragments before an intervening event so global event
+        # order is preserved. The fragment stays in state (marked emitted)
+        # so a delimiter split across that event is still recognized; the
+        # next delta strips the already-emitted prefix from its output.
+        for kind, state in getattr(self, '_pem_state', {}).items():
+            if state['tail'] and not state['open'] and not state.get('emitted'):
+                update = 'agent_message_chunk' if kind == 'message' else 'agent_thought_chunk'
+                self._emit_locked(kind, {'sessionUpdate': update,
+                                         'content': {'type': 'text', 'text': state['tail']}})
+                state['emitted'] = True
+
     def flush_events(self):
         with self.event_lock:
             self._flush_coalesce_locked()
             # Turn boundary: release held delimiter fragments (per stream
             # kind, bounded tail only) and reset PEM state, so a truncated
             # or split block cannot suppress the next turn's diagnostics.
-            for kind, state in getattr(self, '_pem_state', {}).items():
-                if state['tail'] and not state['open']:
-                    self._emit_locked(kind, {'content': {'type': 'text',
-                                                          'text': state['tail']}})
+            self._release_pem_tails_locked()
             self._pem_state = {}
 
     def _scrub_pem_stream(self, text, kind):
+        state = self.__dict__.setdefault('_pem_state', {}).setdefault(
+            kind, {'open': False, 'tail': '', 'emitted': False})
+        emitted_tail = state['tail'] if state.get('emitted') else ''
+        result = self._scrub_pem_stream_inner(text, kind, state)
+        if emitted_tail and result.startswith(emitted_tail):
+            result = result[len(emitted_tail):]
+        return result
+
+    def _scrub_pem_stream_inner(self, text, kind, state):
         """Track PEM private-key blocks across message/thought deltas.
 
         Frames are split/coalesced at 8 KiB before per-frame redaction, so
@@ -605,10 +623,9 @@ class ACPClient:
         interleaved thought updates must not consume a message delimiter.
         Only the bounded tail string is retained, never the source payload.
         """
-        state = self.__dict__.setdefault('_pem_state', {}).setdefault(
-            kind, {'open': False, 'tail': ''})
         text = state['tail'] + text
         state['tail'] = ''
+        state['emitted'] = False
         if state['open']:
             end = _PEM_END.search(text)
             if end is None:
@@ -656,6 +673,7 @@ class ACPClient:
                     text = content['text']
             if text is None:
                 self._flush_coalesce_locked()
+                self._release_pem_tails_locked()
                 self._emit_locked(kind, data)
                 return
             text = self._scrub_pem_stream(text, kind)

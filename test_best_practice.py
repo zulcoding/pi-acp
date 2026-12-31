@@ -189,6 +189,27 @@ class TestRedact(unittest.TestCase):
         self.assertNotIn('MARKERKEYTEN', out)
         for line in out.splitlines():
             self.assertLess(len(line), 9000)
+        # Held suffix is released before an intervening event (global
+        # order), yet a delimiter split across that event still redacts.
+        buf.truncate(0); buf.seek(0)
+        c._emit('message', delta('Summary\n---'))
+        c._emit('usage', {'sessionUpdate': 'usage_update', 'used': 1})
+        c._emit('message', delta('\nFirst line'))
+        c.flush_events()
+        rows = [json.loads(line) for line in buf.getvalue().splitlines()]
+        self.assertEqual([r['type'] for r in rows], ['message', 'message', 'usage', 'message'])
+        self.assertEqual(rows[1]['data']['sessionUpdate'], 'agent_message_chunk')
+        self.assertEqual(''.join(r['data']['content']['text'] for r in rows
+                                 if r['type'] == 'message'),
+                         'Summary\n---\nFirst line')
+        buf.truncate(0); buf.seek(0)
+        c._emit('message', delta('-----BEGIN PRIV'))
+        c._emit('usage', {'sessionUpdate': 'usage_update', 'used': 2})
+        c._emit('message', delta('ATE KEY-----\nMARKERKEYELEVEN\n-----END PRIVATE KEY-----\ndone'))
+        c.flush_events()
+        out = buf.getvalue()
+        self.assertNotIn('MARKERKEYELEVEN', out)
+        self.assertIn('done', out)
 class TestCiWorkflowHardening(unittest.TestCase):
     def test_actions_pinned_permissions_readonly_doctor_unmasked(self):
         workflow = (Path(__file__).resolve().parent / '.github' / 'workflows' / 'ci.yml').read_text(encoding='utf-8')
