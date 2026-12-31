@@ -148,10 +148,11 @@ def _redact_headers(text):
     return _REDACTED if _ARRAY_HEADER.search(output) else output
 
 
-_SECRET_VALUE = re.compile(r'''(?ix)
-    (?P<label>\b(?:[\w.-]+[_-])?(?:authorization(?=[ \t]*=)|(?:set[-_]?cookie|cookie)(?=[ \t]*=)|api[-_ ]?keys?|
-        (?:(?:access|refresh|auth|session|id)[-_ ]?tokens?|token)|passwords?|passwd|secrets?|credentials?)
-        (?:\s+(?:provided|is))?["']?\s*[:=]\s*|\bbearer\s+)
+_SCALAR_SECRET_ASSIGNMENT = r'''(?:(?:authorization|(?:set[-_]?)?cookie)(?=[ \t]*=)|api[-_ ]?keys?|
+    (?:(?:access|refresh|auth|session|id)[-_ ]?tokens?|token)|passwords?|passwd|secrets?|credentials?)
+    (?:\s+(?:provided|is))?["']?\s*[:=]'''
+_SECRET_VALUE = re.compile(rf'''(?ix)
+    (?P<label>\b(?:[\w.-]+[_-])?{_SCALAR_SECRET_ASSIGNMENT}\s*|\bbearer\s+)
     (?:\[redacted\]|(?:bearer|basic)\s+[^\s,;"']+|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s,;&]+)
 ''')
 
@@ -196,9 +197,11 @@ _PEM_OVERLIMIT_END = re.compile(r'-----END [A-Z0-9 ]{25,}\Z')
 # (payload "{}" is "e30"), so only exclude dotted noise like "eyJ1.2.3".
 # Header prefixes cover '{"', '{ "' and '{\n"' JSON spellings.
 _JWT = re.compile(r'\b(?:eyJ|eyAi|ewoi|ewog)[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{2,}(?![A-Za-z0-9_-])')
-_CREDENTIAL_TAIL = re.compile(
-    r'\b(?:authorization|api[-_ ]?key|cookie|token|password|secret|credential)\s*[:=]?\s*(?:bearer|basic)?\s*$',
-    re.I)
+_CREDENTIAL_TAIL = re.compile(rf'''(?ix)
+    (?: (?:\b|(?<=_)){_SCALAR_SECRET_ASSIGNMENT}
+      | \b(?:{_HEADER_FIELD}["']?\s*[:=]|authorization|api[-_ ]?key|cookie|token|password|secret|credential)
+    )\s*(?:(?:bearer|basic)\s*)?\Z
+''')
 _CREDENTIAL_CONTINUATION = re.compile(r'^\s*\S[^\r\n]*')
 _AUTH_SCHEME_ONLY = re.compile(r'\s*(?:bearer|basic)\s*', re.I)
 
@@ -238,6 +241,7 @@ READONLY_TOOL_KINDS = frozenset(('read', 'search', 'fetch', 'think'))
 COALESCE_MAX_CHUNKS = 32
 COALESCE_MAX_BYTES = 8192
 REDACTION_MAX_FRAMES = 64  # never emit unredacted prefixes of over-budget runs
+REDACTION_MAX_BYTES = REDACTION_MAX_FRAMES * COALESCE_MAX_BYTES
 SETUP_MAX_CONFIG_UPDATES = 128
 SAME_SESSION_PROOFS = ('prompt_response', 'cancel_ack')
 PROMPT_STOPS = ('end_turn', 'max_tokens', 'max_turn_requests', 'refusal', 'cancelled')
@@ -332,6 +336,7 @@ class ACPClient:
         self._text_frames = []
         self._text_run_kind = self._text_overflow = None
         self._text_run_unsafe = False
+        self._text_run_raw = bytearray()  # bounded original run, before stream substitutions
         self._credential_pending = set()
         self.env, self.deadline, self.quiet = env or {}, deadline, quiet
         self.capabilities, self.agent_info, self.session_model = {}, None, {}
@@ -628,12 +633,17 @@ class ACPClient:
         self.events_out.write(json.dumps(dict(ts=round(time.time(), 3), agent=self.agent, type=kind, data=redact_secrets(data))) + '\n')
         self.events_out.flush()
 
+    def _overflow_text_run_locked(self):
+        self._text_overflow = True
+        self._text_frames.clear()
+        self._text_run_raw.clear()
+        self._coalesce = None
+
     def _stage_text_frame_locked(self):
         if self._coalesce is None:
             return
         if len(self._text_frames) == REDACTION_MAX_FRAMES:
-            self._text_overflow = True
-            self._text_frames.clear()
+            self._overflow_text_run_locked()
         else:
             self._text_frames.append(self._coalesce[0])
         self._coalesce = None
@@ -645,10 +655,16 @@ class ACPClient:
         self._text_run_kind = self._text_overflow = None
         self._text_frames = []
         unsafe, self._text_run_unsafe = self._text_run_unsafe, False
+        raw, self._text_run_raw = self._text_run_raw, bytearray()
         if overflow:
             self._emit_locked(kind, dict(content=dict(type='text', text=_REDACTED)))
         elif frames:
             joined = ''.join(frame['content']['text'] for frame in frames)
+            if not unsafe and joined.encode() != raw:
+                original = raw.decode()
+                # Continuation masking can remove part of a split label.
+                # PEM is already handled by the streaming scrubber below.
+                unsafe = _redact_non_pem(original) != original
             if unsafe or redact_diagnostic(joined) != joined:
                 for frame in frames:
                     frame['content']['text'] = _REDACTED
@@ -733,6 +749,7 @@ class ACPClient:
             self.__dict__.setdefault('_text_overflow', None)
             self.__dict__.setdefault('_coalesce', None)
             self.__dict__.setdefault('_text_run_unsafe', False)
+            self.__dict__.setdefault('_text_run_raw', bytearray())
             self.__dict__.setdefault('_credential_pending', set())
             content = data.get('content') if isinstance(data, dict) else None
             text = (content.get('text') if kind in ('message', 'thought', 'user_message')
@@ -750,11 +767,17 @@ class ACPClient:
                 self._emit_locked(kind, data)
                 return
             self._text_run_kind = kind
-            # Check the original delta before continuation replacement can
-            # hide a label. The PEM state machine handles delimited key blocks
-            # separately so text around those blocks can still be preserved.
-            if not self._text_overflow and not self._text_run_unsafe:
-                self._text_run_unsafe = _redact_non_pem(text) != text
+            # Keep original deltas for the joined check, and check each delta
+            # separately in case joining erases its leading word boundary.
+            if not self._text_overflow:
+                remaining = REDACTION_MAX_BYTES - len(self._text_run_raw)
+                raw = text.encode() if len(text) <= remaining else None
+                if raw is None or len(raw) > remaining:
+                    self._overflow_text_run_locked()
+                else:
+                    self._text_run_raw.extend(raw)
+                    if not self._text_run_unsafe:
+                        self._text_run_unsafe = _redact_non_pem(text) != text
             if kind in ('message', 'thought'):
                 text = self._scrub_pem_stream(text, kind)
             if kind in self._credential_pending and text.strip():
@@ -766,10 +789,8 @@ class ACPClient:
             if self._text_overflow:
                 return
             encoded = text.encode()
-            if len(encoded) > REDACTION_MAX_FRAMES * COALESCE_MAX_BYTES:
-                self._coalesce = None
-                self._text_frames.clear()
-                self._text_overflow = True
+            if len(encoded) > REDACTION_MAX_BYTES:
+                self._overflow_text_run_locked()
                 return
             offset = 0
             while offset < len(encoded):

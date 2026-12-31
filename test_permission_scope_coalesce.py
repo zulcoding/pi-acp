@@ -1,5 +1,6 @@
 import io, json, sys, time, unittest
-from acp import ACPClient, COALESCE_MAX_BYTES, COALESCE_MAX_CHUNKS, REDACTION_MAX_FRAMES, redact_diagnostic
+from acp import (ACPClient, COALESCE_MAX_BYTES, COALESCE_MAX_CHUNKS,
+                 REDACTION_MAX_BYTES, REDACTION_MAX_FRAMES, redact_diagnostic)
 
 def client(permission='ask', scope='mutating'):
     out = io.StringIO()
@@ -126,6 +127,21 @@ class Coalesce(unittest.TestCase):
                     self.assertNotIn('fixture-token', out.getvalue())
                     self.assertIn('[redacted]', out.getvalue())
 
+    def test_pending_token_does_not_hide_split_authorization_label(self):
+        chunks = ('report token\n', 'Authoriz', 'ation: Basic fixture-split-value')
+        for kind in ('message', 'thought', 'user_message'):
+            for cross_frame in (False, True):
+                with self.subTest(kind=kind, cross_frame=cross_frame):
+                    c, out = client()
+                    prefix = ('safe ',) * (COALESCE_MAX_CHUNKS - 2) if cross_frame else ()
+                    for text in prefix + chunks:
+                        c._emit(kind, dict(content=dict(type='text', text=text)))
+                    c.flush_events()
+                    self.assertNotIn('fixture-split-value', out.getvalue())
+                    rows = [json.loads(line) for line in out.getvalue().splitlines()]
+                    self.assertEqual([row['type'] for row in rows], [kind] * (1 + cross_frame))
+                    self.assertTrue(all(row['data']['content']['text'] == '[redacted]' for row in rows))
+
     def test_interleaved_streams_keep_independent_credential_continuations(self):
         def delta(c, kind, text):
             c._emit(kind, dict(content=dict(type='text', text=text)))
@@ -166,12 +182,34 @@ class Coalesce(unittest.TestCase):
                 rows = [json.loads(line)['type'] for line in out.getvalue().splitlines()]
                 self.assertEqual(rows[:3], [kind, 'usage', 'plan'])
 
+    def test_prefixed_token_values_across_plan_events_are_redacted(self):
+        for kind in ('message', 'thought', 'user_message'):
+            for label in ('access_token', 'refresh_token', 'auth_token'):
+                with self.subTest(kind=kind, label=label):
+                    c, out = client()
+                    c._emit(kind, dict(content=dict(type='text', text=f'{label}=')))
+                    c._emit('plan', dict(entries=[]))
+                    c._emit(kind, dict(content=dict(type='text', text='fixture-prefixed-value')))
+                    c.flush_events()
+                    self.assertNotIn('fixture-prefixed-value', out.getvalue())
+                    rows = [json.loads(line) for line in out.getvalue().splitlines()]
+                    self.assertEqual([row['type'] for row in rows], [kind, 'plan', kind])
+                    self.assertEqual(rows[-1]['data']['content']['text'], '[redacted]')
+
     def test_over_budget_contiguous_run_is_omitted_not_partially_logged(self):
         c, out = client()
         for _ in range(REDACTION_MAX_FRAMES + 1):
             c._emit('message', dict(content=dict(type='text', text='private-prefix' * 580)))
         c.flush_events()
         self.assertNotIn('private-prefix', out.getvalue())
+        self.assertEqual(json.loads(out.getvalue())['data']['content']['text'], '[redacted]')
+
+    def test_raw_run_budget_applies_even_when_continuations_shrink_output(self):
+        c, out = client()
+        for _ in range(2):
+            c._emit('message', dict(content=dict(type='text', text='token=\n')))
+            c._emit('message', dict(content=dict(type='text', text='x' * (REDACTION_MAX_BYTES // 2) + '\n')))
+        c.flush_events()
         self.assertEqual(json.loads(out.getvalue())['data']['content']['text'], '[redacted]')
 
 
