@@ -205,13 +205,16 @@ _CREDENTIAL_TAIL = re.compile(rf'''(?ix)
     )\s*(?:(?:bearer|basic)\s*)?\Z
 ''')
 _CREDENTIAL_START = re.compile(rf'(?ix){_CREDENTIAL_ASSIGNMENT}|\bbearer[ \t]+')
+# Use the same structured header markers as the one-shot scrubber. A
+# truncated pair/record or escaped field can still introduce a value.
+_CREDENTIAL_PREFIXES = (_CREDENTIAL_START, _SECRET_HEADER, _SECRET_RECORD, _ARRAY_HEADER)
 _CREDENTIAL_CARRY = 128
 
 
 def _may_start_credential(text):
     # Scan the full delta: the label can be far from the end of a long
     # first fragment. A newline is not a reliable end for structured values.
-    return (_CREDENTIAL_START.search(text) is not None
+    return (any(pattern.search(text) for pattern in _CREDENTIAL_PREFIXES)
             or _CREDENTIAL_TAIL.search(text[-2 * _CREDENTIAL_CARRY:]) is not None)
 
 
@@ -219,7 +222,7 @@ def _credential_prefix_at_boundary(joined, start):
     # A label may begin at a preserved delta boundary in the bounded carry.
     end = start + 2 * _CREDENTIAL_CARRY
     candidate = joined[start:end]
-    return (_CREDENTIAL_START.match(candidate) is not None
+    return (any(pattern.match(candidate) for pattern in _CREDENTIAL_PREFIXES)
             or (end >= len(joined) and _CREDENTIAL_TAIL.fullmatch(candidate) is not None))
 
 
@@ -294,7 +297,7 @@ def expand(s):
 
 
 class PromptBlocked(Exception):
-    """A local dispatch check rejected a prompt before it reached the adapter."""
+    """A local dispatch check rejected a prompt or steer before writing it."""
     def __init__(self, stop, message):
         super().__init__(message)
         self.stop = stop
@@ -381,6 +384,7 @@ class ACPClient:
         self.permission_worker = None
         self.live_config = None
         self._setup_pending = False
+        self._setup_prior_updates = []  # matching-session discovery before a setup reply
         self._setup_updates = []
         self._setup_cutoff = None  # index of the first setter's request in setup evidence
         self._setup_evidence = []
@@ -465,9 +469,11 @@ class ACPClient:
                 self.terminal_proof = 'uncertain'
                 raise RuntimeError('adapter unavailable for prompt: prior termination unconfirmed')
             rid, self.next_id = self.next_id, self.next_id + 1
-            # event, result, error, proof, method, requested load ID
+            # event, result, error, proof, method, requested load ID, reply sequence,
+            # pre-response discovery snapshots (only for thought-pinned setup)
+            prior_updates = [] if self.thought_level and method in ('session/new', 'session/load') else None
             slot = [threading.Event(), None, None, None, method,
-                    params.get('sessionId') if method == 'session/load' else None, None]
+                    params.get('sessionId') if method == 'session/load' else None, None, prior_updates]
             self.pending[rid] = slot
             if (self._setup_pending and self._setup_cutoff is None
                     and method in ('session/set_config_option', 'session/set_model')):
@@ -499,7 +505,7 @@ class ACPClient:
                             self._send(message, min(deadline, time.monotonic() + 5))
                     if dispatch_check is None and not self.thought_level:
                         self._send(message, min(deadline, time.monotonic() + 5) if cancelled is not None else deadline)
-            elif steer_scope is not None:
+            elif method == '_session/steering':
                 with self.prompt_gate, self.lock:
                     if self.prompt_scope != steer_scope or not self._prompt_accepts_permission_locked():
                         return {'outcome': 'promptRequired'}
@@ -616,6 +622,16 @@ class ACPClient:
                                     self.session_model = {}
                                     self.live_config = None
                                     self._setup_pending = True
+                                    prior_updates = slot[7]
+                                    if prior_updates is None:
+                                        self._setup_prior_updates = []
+                                    elif len(prior_updates) > SETUP_MAX_CONFIG_UPDATES:
+                                        # Unknown new-session identity means we can't
+                                        # safely discard any over-budget discovery.
+                                        self._setup_prior_updates = None
+                                    else:
+                                        self._setup_prior_updates = [options for sid, options in prior_updates
+                                                                     if sid == session_id]
                                     self._setup_updates = []
                                     self._setup_cutoff = None
                                     self._setup_evidence = []
@@ -864,6 +880,15 @@ class ACPClient:
             kind = update['sessionUpdate']
             session_id = params.get('sessionId')
             with self.lock:
+                if kind == 'config_option_update' and self.thought_level and isinstance(session_id, str) and session_id:
+                    # A new ID isn't known until its reply. A load already
+                    # has an expected ID. Only capture during the request.
+                    for slot in self.pending.values():
+                        if slot[4] not in ('session/new', 'session/load') or (slot[5] is not None and slot[5] != session_id):
+                            continue
+                        prior_updates = slot[7]
+                        if prior_updates is not None and len(prior_updates) <= SETUP_MAX_CONFIG_UPDATES:
+                            prior_updates.append((session_id, update.get('configOptions') or []))
                 if self.session_id is not None and session_id != self.session_id:
                     return
                 # ACP updates have a session ID but no prompt ID. Preserve setup/replay
@@ -1034,8 +1059,12 @@ class ACPClient:
 
     def _check_thought_evidence_locked(self):
         # Also cover clients without a named Pi lane (e.g. acp.py run).
-        if self.thought_level and config_thought(self.live_config, self.session_model) is None:
-            raise PromptBlocked('lane_blocked', 'thought-option evidence is incomplete or inconsistent')
+        if self.thought_level:
+            effective = config_thought(self.live_config, self.session_model)
+            if effective is None:
+                raise PromptBlocked('lane_blocked', 'thought-option evidence is incomplete or inconsistent')
+            if effective != self.thought_level:
+                raise PromptBlocked('lane_blocked', 'live thought level differs from the requested level')
 
     def probe_session_options(self, cwd, timeout, session_id=None):
         # Spec: MUST NOT call session/options or send configOptions unless advertised.
@@ -1193,6 +1222,9 @@ class ACPClient:
         with self.lock:
             self.session_id = session_id
             self.session_model = {}  # never expose a previous setup as evidence for this one
+            prior_updates, self._setup_prior_updates = self._setup_prior_updates, []
+        if prior_updates is None:
+            raise RuntimeError('too many configuration updates before session setup response')
         options = sess.get('configOptions') or []
         ids = [c.get('id') for c in options]
         models = sess.get('models') or {}
@@ -1208,6 +1240,13 @@ class ACPClient:
             pre_thought_ids = thought_ids.copy()
             self._reported_thought(sess, thought_ids)
         setup_thought_ids = thought_ids.copy()
+        for options_before_reply in prior_updates:
+            # Discover identities, not values: the setup response and verified
+            # setters supersede pre-response snapshots.
+            for option in options_before_reply:
+                if is_thought_option(option) and not valid_thought_option_id(option.get('id')):
+                    raise ValueError('adapter reported an invalid thought option ID')
+            thought_ids.update(discover_thought_ids(options_before_reply))
         audit = dict(requested=model, effective=setup_model, model_verified=False, currentModelId=None,
                      initial_model_id=current or model_config.get('currentValue'), setter_reported_model_id=None,
                      verification_source='not_requested' if not model else 'pending', configOptions=ids,
@@ -1408,7 +1447,7 @@ class ACPClient:
             dict(sessionId=self.session_id,
                  prompt=[dict(type='text', text=prompt)],
                  _meta=dict(steering=dict(idleBehavior='promptRequired'))),
-            min(timeout, 60), **(dict(steer_scope=scope, dispatch_check=dispatch_check) if scope is not None else {}))
+            min(timeout, 60), steer_scope=scope, dispatch_check=dispatch_check)
 
     def cancel_current(self, *, scope=None, cancelled=None):
         with self.prompt_gate, self.permission_changed:
@@ -1573,6 +1612,8 @@ def main():
         stop = client.run_turn(a.cwd, prompt, model, a.timeout)
     except KeyboardInterrupt:
         error = 'interrupted'
+    except PromptBlocked as e:
+        stop, error = e.stop, redact_diagnostic(str(e))
     except Exception as e:
         error = redact_diagnostic(f'{type(e).__name__}: {e}')
     finally:

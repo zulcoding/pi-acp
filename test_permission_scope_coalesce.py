@@ -184,6 +184,65 @@ class Coalesce(unittest.TestCase):
                     c.flush_events()
                     self.assertNotIn('fixture-secret-fragment', out.getvalue())
 
+    def test_structured_header_fragments_do_not_escape_across_notifications(self):
+        kinds = ('agent_message_chunk', 'agent_thought_chunk', 'user_message_chunk')
+        events = ('message', 'thought', 'user_message')
+        forms = (
+            ('["Authorization", "Basic first', '"]'),
+            ('{"name":"Authorization","value":"Basic first', '"}'),
+            (r'{\"Authorization\":\"Basic first', r'\"}'),
+            ('requestHeaders: {\n  Custom: "first\n', '"}'),
+            ('["Accept", "text/html", "Authorization", "first', '"]'),
+        )
+        for index, kind in enumerate(kinds):
+            other = (index + 1) % len(kinds)
+            for prefix, suffix in forms:
+                for separator in (None, 'plan', 'usage_update', kinds[other]):
+                    for split in (False, True):
+                        with self.subTest(kind=kind, prefix=prefix, separator=separator, split=split):
+                            c, out = client()
+
+                            def update(update_kind, **data):
+                                c._handle_notification(dict(method='session/update', params=dict(
+                                    sessionId='s1', update=dict(sessionUpdate=update_kind, **data))))
+
+                            def delta(stream, text):
+                                update(stream, content=dict(type='text', text=text))
+
+                            def interleave():
+                                if separator == 'plan':
+                                    update('plan', entries=[])
+                                elif separator == 'usage_update':
+                                    update('usage_update', used=1, size=272000)
+                                elif separator:
+                                    delta(separator, 'ordinary text')
+
+                            if split:
+                                i = prefix.index('uthorization') + 5 if 'uthorization' in prefix else 10
+                                delta(kind, prefix[:i])
+                                interleave()
+                                delta(kind, prefix[i:])
+                            else:
+                                delta(kind, prefix)
+                            interleave()
+                            delta(kind, 'fixture-tail' + suffix)
+                            c.flush_events()
+                            delta(kind, 'safe next turn')
+                            c.flush_events()
+                            self.assertNotIn('first', out.getvalue())
+                            self.assertNotIn('fixture-tail', out.getvalue())
+                            rows = list(map(json.loads, out.getvalue().splitlines()))
+                            self.assertEqual(rows[-1]['data']['content']['text'], 'safe next turn')
+                            if separator:
+                                separator_event = events[other] if separator == kinds[other] else {
+                                    'plan': 'plan', 'usage_update': 'usage'}[separator]
+                                self.assertEqual([row['type'] for row in rows],
+                                                 ([events[index], separator_event] * (1 + split))
+                                                 + [events[index], events[index]])
+                                if separator == kinds[other]:
+                                    self.assertTrue(all(row['data']['content']['text'] == 'ordinary text'
+                                                        for row in rows[1:-1:2]))
+
     def test_credential_value_across_intervening_events_is_redacted(self):
         for kind in ('message', 'thought', 'user_message'):
             with self.subTest(kind=kind):
