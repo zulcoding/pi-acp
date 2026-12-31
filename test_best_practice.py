@@ -202,6 +202,17 @@ class TestRedact(unittest.TestCase):
         self.assertEqual(''.join(r['data']['content']['text'] for r in rows
                                  if r['type'] == 'message'),
                          'Summary\n---\nFirst line')
+        # A distinct later suffix identical to the emitted one is kept.
+        buf.truncate(0); buf.seek(0)
+        c._emit('message', delta('state-'))
+        c._emit('usage', {'sessionUpdate': 'usage_update', 'used': 4})
+        c._emit('message', delta('of-the-'))
+        c._emit('message', delta('art'))
+        c.flush_events()
+        rows = [json.loads(line) for line in buf.getvalue().splitlines()]
+        self.assertEqual(''.join(r['data']['content']['text'] for r in rows
+                                 if r['type'] == 'message'),
+                         'state-of-the-art')
         buf.truncate(0); buf.seek(0)
         c._emit('message', delta('-----BEGIN PRIV'))
         c._emit('usage', {'sessionUpdate': 'usage_update', 'used': 2})

@@ -611,11 +611,13 @@ class ACPClient:
             kind, {'open': False, 'tail': '', 'emitted_len': 0})
         emitted = state['tail'][:state.get('emitted_len', 0)]
         result = self._scrub_pem_stream_inner(text, kind, state)
+        # Preserve the emitted prefix only while the same fragment is
+        # still pending (nothing else was produced). Once it is consumed
+        # into output, a later identical suffix is distinct text.
+        pending_same = bool(state['tail']) and result in ('', emitted)
         if emitted and result.startswith(emitted):
             result = result[len(emitted):]
-        # A newly held tail may extend the emitted prefix; keep tracking
-        # how much of it is already in the log so it is never re-emitted.
-        state['emitted_len'] = len(emitted) if state['tail'].startswith(emitted) and emitted else 0
+        state['emitted_len'] = len(emitted) if pending_same else 0
         return result
 
     def _scrub_pem_stream_inner(self, text, kind, state):
