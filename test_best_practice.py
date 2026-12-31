@@ -33,6 +33,13 @@ class TestRedact(unittest.TestCase):
             self.assertEqual(redact_diagnostic(expected), expected)  # idempotent
         out = redact_secrets({'error': 'redis://default:MARKERPASS@cache:6379/0 down'})
         self.assertNotIn('MARKERPASS', out['error'])
+        # Password-only DSN (empty user) and apostrophe-bearing password.
+        self.assertEqual(redact_diagnostic('redis://:MARKERPASS@cache:6379/0'),
+                         'redis://:[redacted]@cache:6379/0')
+        self.assertNotIn('MARKERPASS', redact_diagnostic("redis://:MARKER'PASS@cache:6379/0"))
+        # Authority boundary: port + query email is not a password.
+        self.assertEqual(redact_diagnostic('https://host.example:8443?to=dev@example.org'),
+                         'https://host.example:8443?to=dev@example.org')
     def test_jwt_shape_redacted(self):
         jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.MARKERsignaturepart'
         self.assertEqual(redact_diagnostic(f'auth failed for {jwt} retry'),
@@ -42,6 +49,10 @@ class TestRedact(unittest.TestCase):
         # Small claim sets are still valid signed JWTs (payload "{}" = e30).
         small = 'eyJhbGciOiJIUzI1NiJ9.e30.MARKERsignaturepart'
         self.assertEqual(redact_diagnostic(f'auth failed for {small} retry'),
+                         'auth failed for [redacted] retry')
+        # Whitespace-formatted JSON header ('{ "alg"...') starts eyAi.
+        spaced = 'eyAiYWxnIjoiSFMyNTYifQ.e30.MARKERsignaturepart'
+        self.assertEqual(redact_diagnostic(f'auth failed for {spaced} retry'),
                          'auth failed for [redacted] retry')
     def test_pem_private_key_redacted(self):
         pem = '-----BEGIN RSA PRIVATE KEY-----\nMARKERKEYMATERIAL\n-----END RSA PRIVATE KEY-----'
@@ -53,6 +64,33 @@ class TestRedact(unittest.TestCase):
         # Public certificate blocks are not secret.
         cert = '-----BEGIN CERTIFICATE-----\nPUBLICDATA\n-----END CERTIFICATE-----'
         self.assertEqual(redact_diagnostic(cert), cert)
+        # Orphan END: BEGIN fell in an earlier frame; key material before
+        # the END marker must not survive.
+        out = redact_diagnostic('MARKERKEYMATERIAL\n-----END PRIVATE KEY-----\nafter')
+        self.assertNotIn('MARKERKEYMATERIAL', out)
+        self.assertIn('after', out)
+    def test_pem_split_across_event_frames(self):
+        import threading
+        buf = io.StringIO()
+        c = ACPClient.__new__(ACPClient)
+        c.event_lock = threading.Lock(); c.event_count = 0; c.counts = {}; c.agent = 't'; c.events_out = buf
+        def delta(text):
+            return {'content': {'type': 'text', 'text': text}}
+        # Oversize single delta: BEGIN ends at the 8 KiB frame boundary.
+        pad = 'x' * (8192 - len('-----BEGIN PRIVATE KEY-----'))
+        c._emit('message', delta(pad + '-----BEGIN PRIVATE KEY-----\nMARKERKEYONE\n-----END PRIVATE KEY-----'))
+        c.flush_events()
+        self.assertNotIn('MARKERKEYONE', buf.getvalue())
+        # Multi-delta: pure key-material continuation frame has no marker.
+        buf.truncate(0); buf.seek(0)
+        c._emit('message', delta('key:\n-----BEGIN PRIVATE KEY-----\nMARKERKEYTWO\n'))
+        c._emit('message', delta('MARKERKEYTHREE\n'))
+        c._emit('message', delta('-----END PRIVATE KEY-----\ndone'))
+        c.flush_events()
+        out = buf.getvalue()
+        self.assertNotIn('MARKERKEYTWO', out)
+        self.assertNotIn('MARKERKEYTHREE', out)
+        self.assertIn('done', out)
 class TestCiWorkflowHardening(unittest.TestCase):
     def test_actions_pinned_permissions_readonly_doctor_unmasked(self):
         workflow = (Path(__file__).resolve().parent / '.github' / 'workflows' / 'ci.yml').read_text(encoding='utf-8')

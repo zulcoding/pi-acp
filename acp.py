@@ -166,17 +166,27 @@ def _redact_scalar(match):
 # Unlabeled credential shapes that appear verbatim in adapter errors
 # (connection failures echo DSNs; auth failures echo JWTs / key material).
 # Labeled scrubbing above cannot see these, so match the shape itself.
+_PEM_BEGIN = re.compile(r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----')
+_PEM_END = re.compile(r'-----END [A-Z0-9 ]*PRIVATE KEY-----')
 _PEM_PRIVATE_KEY = re.compile(
     r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)', re.S)
-_URL_USERINFO = re.compile(r'(://[^/:@\s\'"]+):[^/@\s\'"]+(@)')
+# Orphan END (key material whose BEGIN fell in an earlier frame/chunk):
+# everything up to the END marker is presumed key material.
+_PEM_ORPHAN_END = re.compile(r'.*-----END [A-Z0-9 ]*PRIVATE KEY-----', re.S)
+# Authority only: stop at ?/# so a port+query is never eaten as a password.
+# Empty user is valid (redis password-only DSN); apostrophes occur in passwords.
+_URL_USERINFO = re.compile(r'(://[^/:@\s\'"?#]*):[^/@\s"?#]+(@)')
 # Segment floors stay low: valid signed JWTs can carry tiny claim sets
 # (payload "{}" is "e30"), so only exclude dotted noise like "eyJ1.2.3".
-_JWT = re.compile(r'\beyJ[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{2,}(?![A-Za-z0-9_-])')
+# Header prefixes cover '{"', '{ "' and '{\n"' JSON spellings.
+_JWT = re.compile(r'\b(?:eyJ|eyAi|ewoi)[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{2,}(?![A-Za-z0-9_-])')
 
 
 def redact_diagnostic(text):
     """Scrub labeled credentials in untrusted errors before storing, printing or truncating."""
     text = _PEM_PRIVATE_KEY.sub(_REDACTED, text)
+    if _PEM_END.search(text):
+        text = _PEM_ORPHAN_END.sub(_REDACTED, text)
     text = _SECRET_VALUE.sub(_redact_scalar, _redact_headers(text))
     text = _URL_USERINFO.sub(rf'\1:{_REDACTED}\2', text)
     return _JWT.sub(_REDACTED, text)
@@ -562,6 +572,34 @@ class ACPClient:
         with self.event_lock:
             self._flush_coalesce_locked()
 
+    def _scrub_pem_stream(self, text):
+        """Track PEM private-key blocks across message/thought deltas.
+
+        Frames are split/coalesced at 8 KiB before per-frame redaction, so
+        a key block can span frames: the BEGIN frame is redacted by
+        redact_diagnostic, but pure key-material continuation frames carry
+        no marker. While a block is open, drop everything through its END.
+        """
+        if getattr(self, '_pem_open', False):
+            end = _PEM_END.search(text)
+            if end is None:
+                return _REDACTED
+            self._pem_open = False
+            text = _REDACTED + text[end.end():]
+        # Re-open if this delta starts a block it does not close.
+        pos = 0
+        while (begin := _PEM_BEGIN.search(text, pos)) is not None:
+            end = _PEM_END.search(text, begin.end())
+            if end is None:
+                self._pem_open = True
+                # Drop the open block now; continuation deltas are dropped
+                # above, so no marker needs to survive into the frame
+                # (where it would redact trailing prose after the block).
+                text = text[:begin.start()] + _REDACTED
+                break
+            pos = end.end()
+        return text
+
     def _emit(self, kind, data):
         # Coalesce contiguous message/thought text deltas (bounded) so a
         # streaming burst does not become one event-log frame per token.
@@ -576,6 +614,7 @@ class ACPClient:
                 self._flush_coalesce_locked()
                 self._emit_locked(kind, data)
                 return
+            text = self._scrub_pem_stream(text)
             # Split oversize deltas at codepoint boundaries so no buffered
             # frame ever exceeds the byte bound; order/reassembly preserved.
             pieces = []
