@@ -234,6 +234,8 @@ def provider_rejection(text):
         return 'rate_limit_429'
     if re.search(r'(?<![\w./-])503(?![\w/-]|\.\w)|service[ _-]?unavailable', text, re.I):
         return 'upstream_503'
+    if re.search(r'(?<![\w./-])(?:401|403)(?![\w/-]|\.\w)|unauthori[sz]ed|forbidden', text, re.I):
+        return 'adapter_error'
     return None
 
 

@@ -157,6 +157,31 @@ class AtomicEvidence(unittest.TestCase):
   with self.assertRaisesRegex(ValueError, 'different session identity'):
    c.load_session('s1', '/tmp', 'sonnet', 10)
 
+ def test_later_verified_setter_response_supersedes_older_setup_snapshot(self):
+  c=ACPClient('pi',{},io.StringIO(),thought_level='high')
+  c.capabilities={'sessionCapabilities':{'options':{}}}
+  c.session_options_supported=False; c.pre_session_options=None
+  def request(m,p,t):
+   if m=='session/options': return dict(configOptions=OPTS)
+   if m=='session/new': return dict(sessionId='s1',configOptions=[dict(id='model',currentValue='base')])
+   if p.get('configId')=='model':
+    c._setup_evidence.append((0,'update',dict(sessionUpdate='config_option_update',configOptions=[
+     dict(id='model',currentValue='base'),dict(id='effort',currentValue='low')])))
+    return dict(configOptions=[dict(id='model',currentValue='gpt-6.2-sol')])
+   return dict(configOptions=[dict(id='model',currentValue='gpt-6.2-sol'),dict(id='effort',currentValue='high')])
+  c.request=request; c.new_session('/tmp','gpt-6.2-sol',30)
+  self.assertTrue(c.session_model['thought_level_verified'])
+  self.assertEqual(c.config_snapshot()['effort'],'high')
+
+ def test_other_effort_snapshot_then_mode_update_blocks_dispatch_config(self):
+  c=ACPClient('pi',{},io.StringIO(),thought_level='high')
+  audit=dict(effective='gpt-6.2-sol',thought_option_id='effort')
+  c.live_config={'model':'gpt-6.2-sol','effort':'high'}
+  c._apply_config_update_locked(dict(sessionUpdate='config_option_update',configOptions=[
+   dict(id='model',currentValue='gpt-6.2-sol'),dict(id='reasoning_effort',currentValue='low')]),audit)
+  c._apply_config_update_locked(dict(sessionUpdate='current_mode_update',currentModeId='high'),audit)
+  self.assertEqual(c.config_snapshot(),{})
+
  def test_setup_snapshot_conflict_in_same_batch_fails_before_prompt(self):
   for method in ('new_session', 'load_session'):
    with self.subTest(method=method):

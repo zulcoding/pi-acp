@@ -365,6 +365,8 @@ class ACPClient:
         self._setup_pending = False
         self._setup_updates = []
         self._setup_cutoff = None  # index of the first setter's request in setup evidence
+        self._setup_evidence = []
+        self._reader_sequence = 0
         self.steering_supported = False
 
     def remaining(self, cap):
@@ -450,7 +452,7 @@ class ACPClient:
             self.pending[rid] = slot
             if (self._setup_pending and self._setup_cutoff is None
                     and method in ('session/set_config_option', 'session/set_model')):
-                self._setup_cutoff = len(self._setup_updates)
+                self._setup_cutoff = self._reader_sequence + 1
         try:
             message = dict(jsonrpc='2.0', id=rid, method=method, params=params)
             if prompt:
@@ -561,6 +563,9 @@ class ACPClient:
                 elif 'id' not in msg or ('result' in msg) == ('error' in msg):
                     raise ValueError('invalid RPC response')
                 self.last_activity = (time.monotonic(), time.time())
+                with self.lock:
+                    self._reader_sequence += 1
+                    reader_sequence = self._reader_sequence
                 if 'method' in msg:
                     if 'id' in msg:
                         self._handle_agent_request(msg)
@@ -585,6 +590,7 @@ class ACPClient:
                                     self._setup_pending = True
                                     self._setup_updates = []
                                     self._setup_cutoff = None
+                                    self._setup_evidence = []
                             if slot is self.prompt_slot:
                                 result, error = slot[1:3]
                                 stop = result.get('stopReason') if isinstance(result, dict) else None
@@ -832,6 +838,7 @@ class ACPClient:
                         # option ID is known. Never replay over newer live updates.
                         if len(self._setup_updates) <= SETUP_MAX_CONFIG_UPDATES:
                             self._setup_updates.append(update)
+                            self._setup_evidence.append((self._reader_sequence, 'update', update))
                     elif self.session_id is not None:
                         self._apply_config_update_locked(update, self.session_model)
                 elif kind == 'usage_update':
@@ -1105,6 +1112,12 @@ class ACPClient:
                 self._reported_thought(update, thought_id)
                 self.live_config = {o['id']: o.get('currentValue') for o in options
                                     if isinstance(o, dict) and isinstance(o.get('id'), str)}
+                other_thought_ids = {o.get('id') for o in options if isinstance(o, dict)
+                                     and isinstance(o.get('id'), str) and o.get('id') != thought_id
+                                     and self._thought_option([o])}
+                if thought_id and thought_id not in self.live_config and other_thought_ids:
+                    self.live_config = {}
+                    return
                 self.live_config['model'] = model
             else:
                 if self.agent != 'pi':
@@ -1112,9 +1125,10 @@ class ACPClient:
                 mode = update.get('currentModeId')
                 if not isinstance(mode, str) or not mode:
                     raise ValueError('invalid current mode')
-                if self.live_config is None:
-                    self.live_config = {'model': audit.get('effective')}
-                self.live_config[thought_id or 'thought_level'] = mode
+                if not thought_id or self.live_config is None or thought_id not in self.live_config:
+                    self.live_config = {}
+                    return
+                self.live_config[thought_id] = mode
         except (ValueError, AttributeError, TypeError):
             self.live_config = {}  # contradictory or malformed: block dispatch
 
@@ -1158,6 +1172,8 @@ class ACPClient:
                 updated = updated if isinstance(updated, dict) else {}
                 model_setter_used = True
                 latest_response = updated
+                with self.lock:
+                    self._setup_evidence.append((self._reader_sequence, 'setter', updated))
                 reported = self._reported_model(updated)
                 if reported is not None and reported != model:
                     raise ValueError('adapter reported a different effective model')
@@ -1185,6 +1201,8 @@ class ACPClient:
                                        dict(sessionId=self.session_id, configId=tid, value=self.thought_level),
                                        min(timeout, 60))
                 updated = updated if isinstance(updated, dict) else {}
+                with self.lock:
+                    self._setup_evidence.append((self._reader_sequence, 'setter', updated))
                 if self._reported_thought(updated, tid) != self.thought_level:
                     raise ValueError('adapter did not verify the requested thought level')
                 final_model = self._reported_model(updated)
@@ -1233,13 +1251,21 @@ class ACPClient:
                 raise
         with self.lock:
             updates, self._setup_updates = self._setup_updates, []
+            evidence, self._setup_evidence = self._setup_evidence, []
             cutoff, self._setup_cutoff = self._setup_cutoff, None
             self._setup_pending = False
             if len(updates) > SETUP_MAX_CONFIG_UPDATES:
                 raise RuntimeError('too many configuration updates during session setup')
             initial_thought = self._reported_thought(sess) if self.thought_level and updates else None
-            for index, update in enumerate(updates):
-                if update['sessionUpdate'] == 'config_option_update' and (cutoff is None or index < cutoff):
+            replay = evidence or [(index, 'update', update) for index, update in enumerate(updates)]
+            for sequence, evidence_kind, payload in sorted(replay, key=lambda item: item[0]):
+                update = payload
+                if evidence_kind == 'setter':
+                    if not isinstance(payload, dict) or not isinstance(payload.get('configOptions'), list):
+                        continue
+                    update = dict(sessionUpdate='config_option_update', configOptions=payload['configOptions'])
+                if (evidence_kind == 'update' and update['sessionUpdate'] == 'config_option_update'
+                        and (cutoff is None or sequence < cutoff)):
                     # These snapshots precede any explicit change by a setter;
                     # they are part of the setup response's evidence.
                     model_now = self._reported_model(update)
