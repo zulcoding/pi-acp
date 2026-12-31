@@ -115,19 +115,22 @@ Rules:
   the session timeout. `send --wait` waits the effective prompt timeout +
   120s cancel grace. Standalone `wait --timeout` is unchanged.
 - `run` and `send --wait` accept `--max-resumes N` (0–3, default 0).
-  A positive limit requires `daemon_capabilities.cancel_intent_tracking_runtime: true`
-  in live daemon status. The legacy `cancel_intent_tracking` flag is not accepted.
+  A positive limit requires `cancel_intent_tracking_runtime: true` and
+  `linked_continuations: true` in live `daemon_capabilities`. The legacy
+  `cancel_intent_tracking` flag is not accepted.
   Close an older daemon first, then use `pi_subagent.py resume <name>` with
   the updated code if the adapter supports `loadSession`; otherwise use
   `pi_subagent.py spawn` with a fresh name (`close` keeps the saved state).
   A clean `max_tokens` stop can trigger a delta prompt to verify state and
   not repeat completed actions. Lane and context checks still apply.
   On prompt timeout or a socket-class adapter error, partial output is
-  checkpointed and queued turns are skipped. An automatic recovery prompt
-  requires a positive `--max-resumes` and `terminal_proof` of
-  `prompt_response` or `cancel_ack` for that prompt. The recovery prompt
-  asks the model to verify state and report uncertain effects rather than
-  replay actions.
+  checkpointed and queued turns are skipped. Recovery requires a positive
+  `--max-resumes` and terminal proof for that exact prompt: `cancel_ack`
+  for timeout or `prompt_response` for a structured socket error. A terminal
+  outcome received during cancel grace is preserved, not turned into a
+  timeout. A continuation is rejected if another turn has intervened.
+  The recovery prompt asks the model to verify state and report uncertain
+  effects rather than replay actions.
   `terminal_proof: uncertain` stops the client and session from accepting
   prompts. Neither `uncertain` nor `transport_closed` allows same-session
   continuation. After confirming adapter cleanup, explicitly use

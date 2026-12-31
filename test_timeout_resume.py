@@ -34,7 +34,8 @@ class CanResume(unittest.TestCase):
             for proof in (None, 'not_dispatched', 'uncertain', 'transport_closed', 'prompt_response', 'cancel_ack'):
                 with self.subTest(error_class=error_class, proof=proof):
                     row = dict(stopReason='error', error_class=error_class, error='x', terminal_proof=proof)
-                    self.assertEqual(pi_subagent.can_resume(row), proof in ('prompt_response', 'cancel_ack'))
+                    expected = 'cancel_ack' if error_class == 'timeout' else 'prompt_response'
+                    self.assertEqual(pi_subagent.can_resume(row), proof == expected)
                     self.assertFalse(pi_subagent.can_resume(dict(row, cancel_requested=True)))
 
     def test_other_stops(self):

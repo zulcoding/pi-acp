@@ -1,4 +1,9 @@
+import fcntl
+import json
+import stat
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 import pi_subagent as ps
 
@@ -10,7 +15,7 @@ INFO={"role":"sol","permission":"deny","permission_scope":"all","lane_instance":
 def mock_transcript(sd,rows=ROWS):
     sd.return_value.__truediv__.return_value.is_file.return_value=True
     sd.return_value.__truediv__.return_value.read_bytes.return_value="\n".join(
-        __import__("json").dumps(r) for r in rows).encode()
+        json.dumps(r) for r in rows).encode()
 
 class UndoTurns(unittest.TestCase):
     def test_drop_last_completed_ignores_pending(self):
@@ -62,7 +67,7 @@ class UndoTurns(unittest.TestCase):
              patch.object(ps,"session_dir") as sd, \
              patch.object(ps,"spawn",return_value={"lane_instance":"i1","permission":"deny","permission_scope":"all","lane_verified":True}), \
              patch.object(ps,"send",side_effect=ps.CallError("seed failed")), \
-             patch.object(ps,"close_spawned",return_value={"ok":True}) as cl:
+             patch.object(ps,"close_spawned",return_value={"adapter_cleanup_confirmed":True}) as cl:
             mock_transcript(sd)
             with self.assertRaises(ps.CallError) as cm:
                 ps.undo("old","new",1,60)
@@ -75,17 +80,19 @@ class UndoTurns(unittest.TestCase):
         kept,dropped=ps.undo_turns(rows,1,generation="g1")
         self.assertEqual([u["turn_id"] for u,_ in dropped],["t1"])
         self.assertEqual(kept,[])
-    def test_seed_without_ack_closes_fork(self):
-        bad={"completed_successfully":True,"result":{"stopReason":"end_turn","text":"doing stuff"}}
+    def test_seed_without_ack_closes_fork_and_hides_arbitrary_echo(self):
+        bad={"completed_successfully":True,"result":{"stopReason":"end_turn","text":"unlabeled private seed text"}}
         with patch.object(ps,"call",return_value=STATE), patch.object(ps,"verify_lane",return_value=INFO), \
              patch.object(ps,"session_dir") as sd, \
              patch.object(ps,"spawn",return_value={"lane_instance":"i1","permission":"deny","permission_scope":"all","lane_verified":True}), \
              patch.object(ps,"send",return_value=bad), \
-             patch.object(ps,"close_spawned",return_value={"ok":True}) as cl:
+             patch.object(ps,"close_spawned",return_value={"adapter_cleanup_confirmed":True}) as cl:
             mock_transcript(sd)
-            with self.assertRaises(ps.CallError):
+            with self.assertRaises(ps.CallError) as exc:
                 ps.undo("old","new",1,60)
         cl.assert_called_once_with("new","i1")
+        self.assertNotIn('unlabeled private seed text',json.dumps(exc.exception.details))
+        self.assertNotIn('seed_result',exc.exception.details)
     def test_malformed_transcript_refused(self):
         with patch.object(ps,"call",return_value=STATE), patch.object(ps,"verify_lane",return_value=INFO), \
              patch.object(ps,"session_dir") as sd:
@@ -126,14 +133,94 @@ class UndoTurns(unittest.TestCase):
             with self.assertRaises(ps.CallError):
                 ps.undo("old","new",1,60)
         se.assert_not_called(); cl.assert_called_once_with("new","i1")
-    def test_undo_forks_same_lane(self):
+    def test_undo_forks_same_lane_and_passes_large_seed_by_private_file(self):
         ack={"completed_successfully":True,"result":{"stopReason":"end_turn","text":"UNDO-SEED-ACK"}}
+        def seed_send(name, prompt, file, *args):
+            self.assertIsNone(prompt)
+            path=Path(file)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode),0o600)
+            self.assertIn('x'*150000,path.read_text())
+            return ack
         with patch.object(ps,"call",return_value=STATE), patch.object(ps,"verify_lane",return_value=INFO), \
              patch.object(ps,"session_dir") as sd, patch.object(ps,"spawn",return_value={"lane_instance":"i1","permission":"deny","permission_scope":"all","lane_verified":True}) as sp, \
-             patch.object(ps,"send",return_value=ack) as se:
-            mock_transcript(sd)
+             patch.object(ps,"send",side_effect=seed_send) as se:
+            mock_transcript(sd,[U('t1','x'*150000),*ROWS[1:]])
             out=ps.undo("old","new",1,60)
         sp.assert_called_once_with("sol","new","/tmp","deny",60,"all")
         self.assertEqual(out["dropped_turns"],["t2"]); self.assertTrue(out["rebilled_as_input"])
-        self.assertIn(chr(34)+"one"+chr(34),se.call_args[0][1])
+        self.assertFalse(Path(se.call_args.args[2]).exists())
+
+    def test_interrupt_and_other_base_exception_close_fork_and_delete_seed(self):
+        for error in (KeyboardInterrupt(),SystemExit(3)):
+            with self.subTest(error=type(error)), patch.object(ps,"call",return_value=STATE), \
+                 patch.object(ps,"verify_lane",return_value=INFO), patch.object(ps,"session_dir") as sd, \
+                 patch.object(ps,"spawn",return_value={"lane_instance":"i1","permission":"deny","permission_scope":"all","lane_verified":True}), \
+                 patch.object(ps,"send",side_effect=error) as se, \
+                 patch.object(ps,"close_spawned",return_value={"adapter_cleanup_confirmed":True}) as cl:
+                mock_transcript(sd)
+                with self.assertRaises(type(error)) as exc:
+                    ps.undo('old','new',1,60)
+                self.assertIs(exc.exception,error)
+                self.assertFalse(Path(se.call_args.args[2]).exists())
+                cl.assert_called_once_with('new','i1')
+
+    def test_seed_send_and_cleanup_errors_do_not_expose_details(self):
+        with patch.object(ps,"call",return_value=STATE), patch.object(ps,"verify_lane",return_value=INFO), \
+             patch.object(ps,"session_dir") as sd, \
+             patch.object(ps,"spawn",return_value={"lane_instance":"i1","permission":"deny","permission_scope":"all","lane_verified":True}), \
+             patch.object(ps,"send",side_effect=ps.CallError('private echo', result=dict(text='private nested'))), \
+             patch.object(ps,"close_spawned",side_effect=ValueError('private cleanup')):
+            mock_transcript(sd)
+            with self.assertRaises(ps.CallError) as exc:
+                ps.undo('old','new',1,60)
+        details=exc.exception.details
+        self.assertNotIn('private',json.dumps(details))
+        self.assertFalse(details['closed']['ok'])
+        self.assertIn('not confirmed',details['cleanup_error'])
+
+    def test_seed_failure_does_not_report_stale_cleanup_as_confirmed(self):
+        with patch.object(ps, 'call', return_value=STATE), patch.object(ps, 'verify_lane', return_value=INFO), \
+             patch.object(ps, 'session_dir') as sd, \
+             patch.object(ps, 'spawn', return_value=dict(lane_instance='i1', permission='deny',
+                                                        permission_scope='all', lane_verified=True)), \
+             patch.object(ps, 'send', side_effect=ps.CallError('seed echo')), \
+             patch.object(ps, 'close_spawned', return_value=dict(lifecycle='stale')):
+            mock_transcript(sd)
+            with self.assertRaises(ps.CallError) as exc:
+                ps.undo('old', 'new')
+        self.assertFalse(exc.exception.details['closed']['ok'])
+
+    def test_continuation_chain_is_one_turn_including_legacy_rows(self):
+        for explicit in (False,True):
+            resume=U('c1',ps.CONTINUE_PROMPT)
+            recover=U('c2',ps.RECOVERY_PROMPT)
+            if explicit:
+                resume['continuation_of']='t1'
+                recover['continuation_of']='c1'
+            rows=[U('t1','original'),dict(A('t1','part1'),stopReason='max_tokens'),resume,
+                  dict(A('c1','part2'),stopReason='error',error_class='timeout',terminal_proof='cancel_ack'),
+                  recover,A('c2','part3'),U('t2','drop'),A('t2','a2')]
+            kept,dropped=ps.undo_turns(rows,generation='g1')
+            self.assertEqual([(u['text'],a['text']) for u,a in kept],[('original','part1part2part3')])
+            self.assertEqual([u['turn_id'] for u,_ in dropped],['t2'])
+            if explicit:
+                recover['continuation_of']='t1'
+                with self.assertRaisesRegex(ValueError,'invalid continuation link'):
+                    ps.undo_turns(rows,generation='g1')
+
+    def test_explicit_standalone_prompt_is_not_inferred_as_a_continuation(self):
+        rows=[U('t1','one'), A('t1','a1'), U('t2','incomplete'),
+              dict(A('t2','partial'),stopReason='max_tokens'),
+              dict(U('t3',ps.CONTINUE_PROMPT),continuation_of=None), A('t3','a3')]
+        with self.assertRaisesRegex(ValueError,'incomplete non-latest'):
+            ps.undo_turns(rows,generation='g1')
+
+    def test_offline_snapshot_refuses_a_live_daemon_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/'source'
+            path.mkdir(mode=0o700)
+            with ps.private_file(path/'daemon.lock','a+') as lock:
+                fcntl.flock(lock,fcntl.LOCK_EX)
+                with self.assertRaisesRegex(ps.CallError,'stable offline checkpoint'):
+                    ps.offline_undo_snapshot(path)
 if __name__=="__main__": unittest.main()

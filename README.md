@@ -18,6 +18,7 @@ follow-ups send only the delta instead of replaying full context.
 | `pi_subagent.py` | Setup check (`doctor`) and lane wrapper (`run`, `spawn`, `send`, `wait`, `list`, `status`, `events`, `permission`, `undo`, `close`, `cancel`) for the pinned `sol` and `astra` lanes. JSON output. |
 | `acp_session.py` | Persistent session daemon + CLI (`start`, `send`/`steer`, `status`, `events`, `cancel`/`interrupt`, `close`, `resume`, `wait`, `permission`, `list`). Unix only. |
 | `acp.py` | One-turn ACP client over NDJSON; also the shared protocol/redaction layer. |
+| `lane_policy.py` | Shared lane presets, budgets, permission checks, and continuation policy. |
 | `agents.json` | Adapter registry (command + env per agent). Override with `ACP_AGENTS_JSON`. |
 | `SKILL.md` | Agent-facing usage notes (drop into your harness's skill dir). |
 
@@ -67,7 +68,8 @@ repo-local adapter version, session directory permissions, and lane settings.
 Adapter resolution mirrors spawn: the registry command and env values
 expand against your environment (`$ACP_ADAPTER_DIR/pi-acp` works), and a
 bare adapter name is looked up on the effective PATH (registry `env.PATH`
-if set, else your PATH), then the repo's `node_modules/.bin`. Commands
+if set, else your PATH), then the repo's `node_modules/.bin`. Node and Pi
+are checked on that same effective PATH. Commands
 with `/` are checked as paths. If the adapter is found only in the repo it
 warns (installed, not yet discoverable by spawn): follow the
 effective-PATH remediation before spawning. A lane model without a
@@ -199,8 +201,9 @@ python3 pi_subagent.py send myproj-sol-1 --prompt "<delta only>" --wait --max-re
 
 `--max-resumes N` accepts 0–3 additional turns. It works with `run` (which
 always waits) or `send --wait`, and defaults to 0. A positive limit requires
-a running daemon that advertises `daemon_capabilities.cancel_intent_tracking_runtime: true`
-explicitly in live status. The legacy `cancel_intent_tracking` flag is not
+a running daemon whose live `daemon_capabilities` advertises both
+`cancel_intent_tracking_runtime: true` and `linked_continuations: true`.
+The legacy `cancel_intent_tracking` flag is not
 accepted because an older daemon can echo it from a checkpoint.
 To upgrade an older daemon, close it, then use `pi_subagent.py resume <name>`
 with the updated code if the adapter supports `loadSession`. Otherwise,
@@ -209,13 +212,14 @@ The default and `0` still work with older daemons. Use only with one writer per 
 After a clean `max_tokens` stop, the wrapper sends a short
 continuation prompt to the same verified daemon, telling the model to check
 state and not repeat completed actions. The daemon still enforces its context
-cap. For a prompt timeout or a socket-class error reported by the adapter,
-partial output is checkpointed and already queued turns are marked `skipped`,
-even if the prompt is confirmed stopped. Only a new send can start another
-turn. The wrapper can send a recovery prompt only with a positive
-`--max-resumes` limit and `terminal_proof` of `prompt_response` or `cancel_ack`
-(a valid reply to that exact prompt request). The recovery prompt tells the
-model to verify state and report uncertain effects rather than replay them.
+cap. A terminal outcome received during timeout-cancel grace is preserved:
+a late refusal, request limit, or completed turn does not trigger recovery.
+For an actual timeout or socket error, partial output is checkpointed and
+queued turns are marked `skipped`. A positive `--max-resumes` can recover
+only from a timeout with `cancel_ack` proof or a structured socket error
+with `prompt_response` proof. The daemon accepts a linked continuation only
+when no other turn has intervened. The recovery prompt tells the model to
+verify state and report uncertain effects rather than replay them.
 A terminal reply proves the turn ended, not what its actions did.
 
 If `terminal_proof` is `uncertain`, the client and session stop accepting
@@ -271,8 +275,9 @@ python3 pi_subagent.py undo myproj-sol-1 --to myproj-sol-2 --turns 1
 The adapter cannot rewind Pi context, so undo forks: a new lane-verified
 session (same role/cwd) is seeded with the kept transcript minus the last
 `--turns` completed turns. Kept history is rebilled as input and the
-source session is left untouched. Use it after a provider rejects a
-message and poisons a session.
+source session is left untouched. A clean continuation chain counts as one
+completed turn. Undo can read a stable saved checkpoint and transcript
+if the provider rejected a message and the source daemon has exited.
 
 By default the fork is spawned with permission `deny` (permission-denied
 reseed): mediated tool requests are refused whatever the source
@@ -284,7 +289,8 @@ later turns, so only undo history you trust. `--allow-active-reseed` is
 the explicit opt-in to inherit the source permission/scope instead;
 that is a best-effort active reseed, not an enforceable context-only
 import. The seed must complete with the exact acknowledgement or the
-fork is closed.
+fork is closed. Seed text travels via a temporary owner-only file rather
+than argv; failed-seed diagnostics omit transcript and result text.
 
 ## Safety properties
 
@@ -308,12 +314,13 @@ fork is closed.
   only for mutating or unknown kinds (`edit`/`delete`/`move`/
   `execute`/`other`/unrecognized, fail-closed). The `astra` lane rejects
   `--permission ask --permission-scope mutating` with `lane_blocked`.
-  `deny` and `allow` semantics are unchanged by scope.
-- **Event log coalescing + loud adapter failure:** contiguous
-  message/thought text deltas are merged into bounded event frames
-  (32 chunks / 8 KiB, order preserved, flushed before any other
-  event); if the adapter exits, an explicit `adapter_exit` event is
-  recorded and a mid-turn prompt fails as `adapter exited mid-turn`
+  `deny` and `allow` semantics are unchanged by scope. If the adapter
+  offers multiple `allow_once` choices, none is approved.
+- **Event log coalescing + loud adapter failure:** contiguous text deltas
+  are buffered until the run ends so credentials split across frames can
+  be redacted. Event frames are bounded (32 chunks / 8 KiB, order preserved);
+  runs beyond 64 frames are omitted. If the adapter exits, an explicit
+  `adapter_exit` event is recorded and a mid-turn prompt fails as `adapter exited mid-turn`
   instead of hanging. `usage_update` context occupancy and the
   context cap are unchanged.
   Pi and the adapter run as your user; actions the adapter never asks about

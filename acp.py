@@ -15,6 +15,8 @@ import tempfile
 import threading
 import time
 
+from lane_policy import MAX_TOKENS
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 REGISTRY = os.path.join(HERE, 'agents.json')
 # Optional credential-provider scripts may be declared per agent in
@@ -226,6 +228,7 @@ MUTATING_TOOL_KINDS = frozenset(('edit', 'delete', 'move', 'execute', 'other'))
 READONLY_TOOL_KINDS = frozenset(('read', 'search', 'fetch', 'think'))
 COALESCE_MAX_CHUNKS = 32
 COALESCE_MAX_BYTES = 8192
+REDACTION_MAX_FRAMES = 64  # never emit unredacted prefixes of over-budget runs
 SAME_SESSION_PROOFS = ('prompt_response', 'cancel_ack')
 PROMPT_STOPS = ('end_turn', 'max_tokens', 'max_turn_requests', 'refusal', 'cancelled')
 TURN_UPDATES = frozenset(('agent_message_chunk', 'agent_thought_chunk', 'user_message_chunk',
@@ -315,7 +318,9 @@ class ACPClient:
         if permission_scope not in ('all', 'mutating'):
             raise ValueError('permission_scope must be all or mutating')
         self.gate_scope = permission_scope
-        self._coalesce = None  # [kind, data, chunks, bytes] contiguous delta buffer
+        self._coalesce = None  # [data, chunks, bytes] contiguous delta buffer
+        self._text_frames = []
+        self._text_run_kind = self._text_overflow = None
         self.env, self.deadline, self.quiet = env or {}, deadline, quiet
         self.capabilities, self.agent_info, self.session_model = {}, None, {}
         self.session_options_supported = False
@@ -441,7 +446,12 @@ class ACPClient:
                         self.answered.clear()
                         self.prompt_active, self.cancelling = True, False
                         self.prompt_deadline = deadline
-                    self._send(message, min(deadline, time.monotonic() + 5) if cancelled is not None else deadline)
+                        if dispatch_check is not None:
+                            # Don't apply a config update between the check
+                            # and dispatch. Bound the write under the lock.
+                            self._send(message, min(deadline, time.monotonic() + 5))
+                    if dispatch_check is None:
+                        self._send(message, min(deadline, time.monotonic() + 5) if cancelled is not None else deadline)
             elif steer_scope is not None:
                 with self.prompt_gate, self.lock:
                     if self.prompt_scope != steer_scope or not self._prompt_accepts_permission_locked():
@@ -473,14 +483,17 @@ class ACPClient:
                     wait_until = min(deadline, silence_deadline)
                 if slot[0].wait(wait_until - now):
                     break
-        except TimeoutError:
-            if dispatch_at is not None:
-                try:
-                    self.cancel_current()
-                except (OSError, ValueError):
-                    pass  # Failed cancel writes are not proof; a prompt response still can be.
-                slot[0].wait(self.remaining(3))
-            raise
+        except TimeoutError as exc:
+            if dispatch_at is None:
+                raise
+            timeout_error = exc
+            try:
+                self.cancel_current()
+            except (OSError, ValueError):
+                pass  # Failed cancel writes are not proof; a prompt response still can be.
+            slot[0].wait(self.remaining(3))
+        else:
+            timeout_error = None
         finally:
             with self.lock:
                 self.pending.pop(rid, None)
@@ -494,6 +507,11 @@ class ACPClient:
                             self.prompt_frozen = True
                     if self.prompt_slot is slot:
                         self._finish_prompt_locked()
+        # The locked removal above fixes which reply, if any, arrived within
+        # grace. Keep a real terminal reply (including refusal or RPC error).
+        # A cancellation acknowledgement proves termination, not completion.
+        if timeout_error is not None and slot[3] != 'prompt_response':
+            raise timeout_error
         if slot[2] is not None:
             raise AdapterRPCError(method, slot[2])
         if prompt and not slot[3]:
@@ -576,11 +594,33 @@ class ACPClient:
         self.events_out.write(json.dumps(dict(ts=round(time.time(), 3), agent=self.agent, type=kind, data=redact_secrets(data))) + '\n')
         self.events_out.flush()
 
-    def _flush_coalesce_locked(self):
-        if getattr(self, '_coalesce', None) is not None:
-            kind, data = self._coalesce[0], self._coalesce[1]
-            self._coalesce = None
-            self._emit_locked(kind, data)
+    def _stage_text_frame_locked(self):
+        if self._coalesce is None:
+            return
+        if len(self._text_frames) == REDACTION_MAX_FRAMES:
+            self._text_overflow = True
+            self._text_frames.clear()
+        else:
+            self._text_frames.append(self._coalesce[0])
+        self._coalesce = None
+
+    def _flush_text_run_locked(self):
+        kind = self._text_run_kind
+        self._stage_text_frame_locked()
+        frames, overflow = self._text_frames, self._text_overflow
+        self._text_run_kind = self._text_overflow = None
+        self._text_frames = []
+        if overflow:
+            self._emit_locked(kind, dict(content=dict(type='text', text=_REDACTED)))
+        elif frames:
+            texts = [frame['content']['text'] for frame in frames]
+            # Redact with the full contiguous run in view. If it disagrees
+            # with per-frame redaction, the frame boundaries are not safe.
+            if redact_diagnostic(''.join(texts)) != ''.join(map(redact_diagnostic, texts)):
+                for frame in frames:
+                    frame['content']['text'] = _REDACTED
+            for frame in frames:
+                self._emit_locked(kind, frame)
 
     def _release_pem_tails_locked(self, except_kind=None):
         # Emit held fragments before an intervening event so global event
@@ -599,10 +639,8 @@ class ACPClient:
 
     def flush_events(self):
         with self.event_lock:
-            self._flush_coalesce_locked()
-            # Turn boundary: release held delimiter fragments (per stream
-            # kind, bounded tail only) and reset PEM state, so a truncated
-            # or split block cannot suppress the next turn's diagnostics.
+            self._flush_text_run_locked()
+            # Release bounded PEM delimiter fragments before the turn boundary.
             self._release_pem_tails_locked()
             self._pem_state = {}
 
@@ -611,9 +649,6 @@ class ACPClient:
             kind, {'open': False, 'tail': '', 'emitted_len': 0})
         emitted = state['tail'][:state.get('emitted_len', 0)]
         result = self._scrub_pem_stream_inner(text, kind, state)
-        # Preserve the emitted prefix only while the same fragment is
-        # still pending (nothing else was produced). Once it is consumed
-        # into output, a later identical suffix is distinct text.
         pending_same = bool(state['tail']) and result == ''
         if emitted and result.startswith(emitted):
             result = result[len(emitted):]
@@ -621,39 +656,27 @@ class ACPClient:
         return result
 
     def _scrub_pem_stream_inner(self, text, kind, state):
-        """Track PEM private-key blocks across message/thought deltas.
-
-        Frames are split/coalesced at 8 KiB before per-frame redaction, so
-        a key block can span frames: pure key-material continuation frames
-        carry no marker. Redact complete blocks before splitting, drop
-        continuation while a block is open, and hold a bounded suffix that
-        may be a delimiter split across deltas. State is per stream kind:
-        interleaved thought updates must not consume a message delimiter.
-        Only the bounded tail string is retained, never the source payload.
-        """
+        """Track PEM private-key blocks across message/thought deltas."""
         text = state['tail'] + text
         state['tail'] = ''
         if state['open']:
             end = _PEM_END.search(text)
             if end is None:
                 if _PEM_OVERLIMIT_END.search(text):
-                    state['tail'] = '-----END '  # bounded synthetic carry
+                    state['tail'] = '-----END '
                 else:
                     partial = _PEM_PARTIAL_END.search(text)
                     if partial:
                         state['tail'] = partial[0]
-                return ''  # BEGIN delta already emitted the [redacted] marker
+                return ''
             state['open'] = False
             text = _REDACTED + text[end.end():]
-        # Complete blocks first: a block inside one oversize delta must not
-        # reach frame splitting, where its middle frame has no delimiter.
         text = _PEM_COMPLETE.sub(_REDACTED, text)
-        if _PEM_END.search(text):  # orphan END in this delta
+        if _PEM_END.search(text):
             text = _PEM_ORPHAN_END.sub(_REDACTED, text)
         begin = _PEM_BEGIN.search(text)
         if begin is not None:
             state['open'] = True
-            # The same delta may already end mid-END-delimiter.
             partial = _PEM_PARTIAL_END.search(text, begin.end())
             if partial:
                 state['tail'] = partial[0]
@@ -669,51 +692,50 @@ class ACPClient:
         return text
 
     def _emit(self, kind, data):
-        # Coalesce contiguous message/thought text deltas (bounded) so a
-        # streaming burst does not become one event-log frame per token.
-        # Any other event flushes the buffer first, preserving order.
+        # PEM-stream scrubbing precedes bounded staging across the full text run.
         with self.event_lock:
-            text = None
-            if kind in ('message', 'thought') and isinstance(data, dict):
-                content = data.get('content')
-                if isinstance(content, dict) and content.get('type') == 'text' and isinstance(content.get('text'), str):
-                    text = content['text']
-            if text is None:
-                self._flush_coalesce_locked()
+            self.__dict__.setdefault('_text_frames', [])
+            self.__dict__.setdefault('_text_run_kind', None)
+            self.__dict__.setdefault('_text_overflow', None)
+            self.__dict__.setdefault('_coalesce', None)
+            content = data.get('content') if isinstance(data, dict) else None
+            text = (content.get('text') if kind in ('message', 'thought', 'user_message')
+                    and isinstance(content, dict) and content.get('type') == 'text' else None)
+            previous_kind = self._text_run_kind
+            if not isinstance(text, str) or kind != previous_kind:
+                self._flush_text_run_locked()
+                if previous_kind in ('message', 'thought'):
+                    self._release_pem_tails_locked(except_kind=kind if kind in ('message', 'thought') else None)
+            if not isinstance(text, str):
                 self._release_pem_tails_locked()
                 self._emit_locked(kind, data)
                 return
-            # Switching text streams: flush the other kind's buffer and
-            # release its held fragment first, preserving global order.
-            buf = getattr(self, '_coalesce', None)
-            if buf is not None and buf[0] != kind:
-                self._flush_coalesce_locked()
-            self._release_pem_tails_locked(except_kind=kind)
-            text = self._scrub_pem_stream(text, kind)
-            # Split oversize deltas at codepoint boundaries so no buffered
-            # frame ever exceeds the byte bound; order/reassembly preserved.
-            pieces = []
-            rest = text
-            while len(rest.encode()) > COALESCE_MAX_BYTES:
-                cut = rest.encode()[:COALESCE_MAX_BYTES].decode('utf-8', 'ignore')
-                pieces.append(cut)
-                rest = rest[len(cut):]
-            pieces.append(rest)
-            for piece in pieces:
-                buf = getattr(self, '_coalesce', None)
+            if kind in ('message', 'thought'):
+                text = self._scrub_pem_stream(text, kind)
+            self._text_run_kind = kind
+            if self._text_overflow:
+                return
+            encoded = text.encode()
+            if len(encoded) > REDACTION_MAX_FRAMES * COALESCE_MAX_BYTES:
+                self._coalesce = None
+                self._text_frames.clear()
+                self._text_overflow = True
+                return
+            offset = 0
+            while offset < len(encoded):
+                piece = encoded[offset:offset + COALESCE_MAX_BYTES].decode('utf-8', 'ignore')
                 size = len(piece.encode())
-                if buf is not None and buf[0] == kind and buf[3] + size <= COALESCE_MAX_BYTES and buf[2] < COALESCE_MAX_CHUNKS:
-                    buf[1]['content']['text'] += piece
-                    buf[2] += 1
-                    buf[3] += size
-                    if buf[2] >= COALESCE_MAX_CHUNKS or buf[3] >= COALESCE_MAX_BYTES:
-                        self._flush_coalesce_locked()
-                    continue
-                self._flush_coalesce_locked()
-                import copy
-                piece_data = copy.deepcopy(data)
-                piece_data['content']['text'] = piece
-                self._coalesce = [kind, piece_data, 1, size]
+                buf = self._coalesce
+                if buf is not None and buf[2] + size <= COALESCE_MAX_BYTES and buf[1] < COALESCE_MAX_CHUNKS:
+                    buf[0]['content']['text'] += piece
+                    buf[1] += 1
+                    buf[2] += size
+                else:
+                    self._stage_text_frame_locked()
+                    if self._text_overflow:
+                        return
+                    self._coalesce = [dict(data, content=dict(content, text=piece)), 1, size]
+                offset += size
 
     def _handle_notification(self, msg):
         method, params = msg['method'], msg.get('params', {})
@@ -737,8 +759,15 @@ class ACPClient:
                     # Config option updates are full snapshots (ACP replaces the list).
                     # Ignore pre-session announcements; setup response verifies the config.
                     if self.session_id is not None:
-                        self.live_config = {o['id']: o.get('currentValue') for o in update.get('configOptions') or []
-                                            if isinstance(o, dict) and isinstance(o.get('id'), str)}
+                        try:
+                            options = update.get('configOptions') or []
+                            model = self._reported_model(update)
+                            self._reported_thought(update)
+                            self.live_config = {o['id']: o.get('currentValue') for o in options
+                                                if isinstance(o, dict) and isinstance(o.get('id'), str)}
+                            self.live_config['model'] = model
+                        except (ValueError, AttributeError, TypeError):
+                            self.live_config = {}  # contradictory or malformed: block dispatch
                 elif kind == 'usage_update':
                     self._update_usage_locked(update, session_id)
                 self._emit(EVENT_MAP.get(kind, kind), update)
@@ -783,6 +812,7 @@ class ACPClient:
                 tool_kind = None  # malformed kind = unknown = ask/deny, never crash
             readonly = tool_kind in READONLY_TOOL_KINDS
             if (self.permission == 'ask' and valid and self.prompt_scope and options
+                    and sum(o.get('kind') == 'allow_once' for o in options) == 1
                     and len(self.pending_permissions) < 32
                     and not (getattr(self, 'gate_scope', 'all') == 'mutating' and readonly)):
                 tc = params.get('toolCall')
@@ -813,7 +843,9 @@ class ACPClient:
         choice = None
         if not cancelled:
             if decision == 'approve':
-                choice = next((o for o in options if o.get('kind') == 'allow_once'), None)
+                approvals = [o for o in options if o.get('kind') == 'allow_once']
+                if len(approvals) == 1:
+                    choice = approvals[0]
             choice = choice or next((o for o in options if o.get('kind') == 'reject_once'), None)
         outcome = dict(outcome='selected', optionId=choice['optionId']) if choice else dict(outcome='cancelled')
         deadline = time.monotonic() + self.remaining(0.25)
@@ -950,39 +982,68 @@ class ACPClient:
         sess = self.request('session/load', params, min(timeout, 180))
         self._configure_session(session_id, sess, model, timeout, 'session_load', initial_entries=entries)
 
+    def _reported_model(self, response):
+        options = [c.get('currentValue') for c in (response.get('configOptions') or [])
+                   if c.get('id') == 'model']
+        legacy = [(response.get('models') or {}).get('currentModelId'), response.get('currentModelId')]
+        reports = list(options)
+        for value in legacy:
+            if value is None:
+                continue
+            # Codex can decorate its legacy ID with the effort variant. Do
+            # not ignore a different base model, or normalize Pi lane IDs.
+            if (self.agent == 'codex' and reports and isinstance(reports[0], str)
+                    and isinstance(value, str)
+                    and re.fullmatch(re.escape(reports[0]) + r'\[[^\[\]]+\]', value)):
+                continue
+            reports.append(value)
+        if any(not isinstance(v, str) or not v or v != reports[0] for v in reports):
+            raise ValueError('adapter reported contradictory effective models')
+        return reports[0] if reports else None
+
+    def _reported_thought(self, response, option_id=None):
+        options = response.get('configOptions') or []
+        reports = [c.get('currentValue') for c in options
+                   if (option_id is not None and c.get('id') == option_id) or self._thought_option([c])]
+        if self.agent == 'pi':
+            # Pi's legacy mode is its thinking level. It cannot substitute
+            # for the requested config ID, but must agree if reported.
+            reports.extend(v for v in ((response.get('modes') or {}).get('currentModeId'),
+                                       response.get('currentModeId')) if v is not None)
+        if any(not isinstance(v, str) or not v or v != reports[0] for v in reports):
+            raise ValueError('adapter reported contradictory effective thought levels')
+        return next((c['currentValue'] for c in options if option_id is not None and c.get('id') == option_id), None)
+
     def _configure_session(self, session_id, sess, model, timeout, event, initial_entries=None):
         with self.lock:
             self.session_id = session_id
-        options = sess.get('configOptions', [])
+            self.session_model = {}  # never expose a previous setup as evidence for this one
+        options = sess.get('configOptions') or []
         ids = [c.get('id') for c in options]
         models = sess.get('models') or {}
         current = models.get('currentModelId')
         model_config = next((c for c in options if c.get('id') == 'model'), {})
         sample = [o.get('value') for o in model_config.get('options', [])][:20]
         self._emit(event, dict(sessionId=self.session_id, configOptions=ids, modelOptions=sample, models=current))
-        self.session_model = dict(requested=model, effective=model_config.get('currentValue', current),
-                                  model_verified=False, currentModelId=None,
-                                  initial_model_id=current or model_config.get('currentValue'),
-                                  setter_reported_model_id=None,
-                                  verification_source='not_requested' if not model else 'pending',
-                                  configOptions=ids,
-                                  session_options_supported=bool(getattr(self, 'session_options_supported', False)),
-                                  pre_session_config={c.get('id'): c.get('currentValue') for c in (getattr(self, 'pre_session_options', None) or [])},
-                                  initial_config_entries=initial_entries or [],
-                                  modelOptions=sample or [m.get('modelId') for m in models.get('availableModels', [])][:20])
+        setup_model = self._reported_model(sess)
+        if self.thought_level:
+            self._reported_thought(sess)
+        audit = dict(requested=model, effective=setup_model, model_verified=False, currentModelId=None,
+                     initial_model_id=current or model_config.get('currentValue'), setter_reported_model_id=None,
+                     verification_source='not_requested' if not model else 'pending', configOptions=ids,
+                     session_options_supported=self.session_options_supported,
+                     pre_session_config={c.get('id'): c.get('currentValue') for c in (self.pre_session_options or [])},
+                     initial_config_entries=initial_entries or [],
+                     modelOptions=sample or [m.get('modelId') for m in models.get('availableModels', [])][:20])
         initial = {e.get('configId'): e.get('value') for e in (initial_entries or [])}
-        latest_options = options
+        latest_response = sess
         model_setter_used = False
         if model and 'model' in initial:
-            # configOptions is authoritative here; models.currentModelId may carry
-            # a variant suffix (codex: gpt-6-luna[high]) and is not comparable.
-            reported = [c.get('currentValue') for c in options if c.get('id') == 'model']
-            reported = [v for v in reported if v is not None]
-            if not reported or any(v != model for v in reported):
-                self._emit('model_set_failed', dict(model=model, error=f'setup response reported {reported}, requested {model}'))
-                raise ValueError(f'session setup ignored model configOption: reported {reported}, requested {model}')
-            self.session_model.update(effective=model, model_verified=True, setter_reported_model_id=reported[0],
-                                      currentModelId=reported[0], verification_source='session_options_setup')
+            if setup_model != model or model_config.get('currentValue') != model:
+                self._emit('model_set_failed', dict(model=model, error='setup response did not verify requested model'))
+                raise ValueError('session setup ignored model configOption')
+            audit.update(effective=model, model_verified=True, setter_reported_model_id=setup_model,
+                         currentModelId=setup_model, verification_source='session_options_setup')
             self._emit('model_set', dict(model=model, model_verified=True, source='session_options_setup'))
         elif model:
             try:
@@ -992,23 +1053,15 @@ class ACPClient:
                     updated = self.request('session/set_model', dict(sessionId=self.session_id, modelId=model), min(timeout, 60))
                 updated = updated if isinstance(updated, dict) else {}
                 model_setter_used = True
-                if updated.get('configOptions'):
-                    latest_options = updated['configOptions']
-                reported = [c.get('currentValue') for c in (updated.get('configOptions') or [])
-                            if c.get('id') == 'model']
-                reported.append((updated.get('models') or {}).get('currentModelId'))
-                reported.append(updated.get('currentModelId'))
-                reported = [value for value in reported if value is not None]
-                if any(value != model for value in reported):
+                latest_response = updated
+                reported = self._reported_model(updated)
+                if reported is not None and reported != model:
                     raise ValueError('adapter reported a different effective model')
-                # currentModelId must reflect post-set evidence only; the pre-set
-                # value stays in initial_model_id (Luna audit mismatch fix).
-                self.session_model.update(
-                    effective=model, model_verified=bool(reported),
-                    setter_reported_model_id=reported[0] if reported else None,
-                    currentModelId=reported[0] if reported else None,
-                    verification_source='setter_response' if reported else 'acknowledged_only')
-                self._emit('model_set', dict(model=model, model_verified=bool(reported)))
+                # Only post-set evidence is eligible to verify the requested model.
+                audit.update(effective=model, model_verified=reported is not None,
+                             setter_reported_model_id=reported, currentModelId=reported,
+                             verification_source='setter_response' if reported else 'acknowledged_only')
+                self._emit('model_set', dict(model=model, model_verified=reported is not None))
             except Exception as e:
                 self._emit('model_set_failed', dict(model=model, error='adapter rejected model setup' if self.quiet else redact_diagnostic(str(e))[:300]))
                 raise
@@ -1016,14 +1069,9 @@ class ACPClient:
             pre_thought = self._thought_option(getattr(self, 'pre_session_options', None) or [])
             sent_thought_id = pre_thought.get('id') if pre_thought and pre_thought.get('id') in initial else None
 
-            def reported_for(opts, tid):
-                return [v for v in (c.get('currentValue') for c in opts if c.get('id') == tid) if v is not None]
-
             def mark_verified(tid, source):
-                self.session_model.update(thought_level_requested=self.thought_level,
-                                          thought_level_effective=self.thought_level,
-                                          thought_level_verified=True, thought_option_id=tid,
-                                          thought_verification_source=source)
+                audit.update(thought_level_requested=self.thought_level, thought_level_effective=self.thought_level,
+                             thought_level_verified=True, thought_option_id=tid, thought_verification_source=source)
                 self._emit('thought_level_set', dict(thought_level=self.thought_level,
                                                      thought_level_verified=True, source=source))
 
@@ -1033,39 +1081,55 @@ class ACPClient:
                                        dict(sessionId=self.session_id, configId=tid, value=self.thought_level),
                                        min(timeout, 60))
                 updated = updated if isinstance(updated, dict) else {}
-                reported = reported_for(updated.get('configOptions') or [], tid)
-                if not reported or any(v != self.thought_level for v in reported):
-                    raise ValueError(f'adapter reported thought_level {reported}, requested {self.thought_level}')
+                if self._reported_thought(updated, tid) != self.thought_level:
+                    raise ValueError('adapter did not verify the requested thought level')
+                final_model = self._reported_model(updated)
+                if final_model is not None:
+                    audit['effective'] = final_model
+                if model:
+                    if final_model is not None and final_model != model:
+                        raise ValueError('thought setter changed the effective model')
+                    if self.agent == 'pi' and final_model is None:
+                        raise ValueError('thought setter did not verify the final Pi model')
+                    if final_model is not None:
+                        audit.update(effective=final_model, model_verified=True,
+                                     currentModelId=final_model, setter_reported_model_id=final_model,
+                                     verification_source='thought_setter_response')
                 mark_verified(tid, 'setter_response')
 
             try:
                 if sent_thought_id and not model_setter_used:
                     # Verify against the exact ID we sent in configOptions.
+                    reported = self._reported_thought(sess, sent_thought_id)
                     if sent_thought_id not in ids:
                         # Setup response omits the sent thought ID: do not bypass
                         # verification; fall back to a verified setter on that ID.
                         set_thought_verified(sent_thought_id)
                     else:
-                        reported = reported_for(options, sent_thought_id)
-                        if not reported or any(v != self.thought_level for v in reported):
-                            raise ValueError(f'session setup ignored thought configOption: reported {reported}, requested {self.thought_level}')
+                        if reported != self.thought_level:
+                            raise ValueError('session setup ignored thought configOption')
                         mark_verified(sent_thought_id, 'session_options_setup')
                 else:
                     # Thought was deferred (model setter may reset it) or never
                     # sent initially: configure/verify only now, against the
                     # latest config options, after any model setter.
-                    discovered = self._thought_option(latest_options) or self._thought_option(options) or pre_thought
+                    discovered = (self._thought_option(latest_response.get('configOptions') or [])
+                                  or self._thought_option(options) or pre_thought)
                     thought_id = sent_thought_id or (discovered.get('id') if discovered else None)
                     if not thought_id:
                         raise ValueError('adapter does not advertise thought_level config option')
-                    latest_reported = reported_for(latest_options, thought_id) if model_setter_used else []
-                    if latest_reported and all(v == self.thought_level for v in latest_reported):
+                    latest_reported = self._reported_thought(latest_response, thought_id) if model_setter_used else None
+                    if (latest_reported == self.thought_level
+                            and (self.agent != 'pi' or not model or audit['model_verified'])):
                         mark_verified(thought_id, 'model_setter_response')
                     else:
                         set_thought_verified(thought_id)
             except Exception as e:
                 self._emit('thought_level_set_failed', dict(thought_level=self.thought_level, error=redact_diagnostic(str(e))[:300]))
                 raise
+        with self.lock:
+            self.session_model = audit
+
     def usage_snapshot(self):
         with self.lock:
             return dict(self.last_usage) if self.last_usage else None
@@ -1250,7 +1314,7 @@ def main():
             prompt = f.read()
     else:
         prompt = a.prompt
-    if not prompt or len(prompt) // 4 > 272000:
+    if not prompt or len(prompt) // 4 > MAX_TOKENS:
         r.error('prompt required and must not exceed estimated 272k tokens')
     env = {}
     for item in a.env:

@@ -55,18 +55,20 @@ class DoctorTests(unittest.TestCase):
         path.write_text(f'#!/bin/sh\n{script}\n', encoding='utf-8')
         path.chmod(0o700)
 
-    def run_doctor(self, expected_exit=0, node_output='v22.0.0\n', node_exit=0, node_error=None):
-        node_cmd = [str(self.bin / 'node'), '--version']
+    def run_doctor(self, expected_exit=0, node_output='v22.0.0\n', node_exit=0, node_error=None,
+                   node_dir=None, expect_probe=True):
+        node_dir = self.bin if node_dir is None else node_dir
+        node_cmd = [str(node_dir / 'node'), '--version']
         probe = subprocess.CompletedProcess(node_cmd, node_exit, node_output, 'not for output')
         stdout, stderr = io.StringIO(), io.StringIO()
         with (patch.object(cli.subprocess, 'run', return_value=probe, side_effect=node_error) as run,
               contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr)):
             self.assertEqual(cli.main(), expected_exit)
-        if (self.bin / 'node').exists():
+        if expect_probe:
             run.assert_called_once()
             self.assertEqual(run.call_args.args, (node_cmd,))
             self.assertGreater(run.call_args.kwargs['timeout'], 0)
-            self.assertEqual(run.call_args.kwargs['env'], {'PATH': str(self.bin)})
+            self.assertEqual(run.call_args.kwargs['env'], {'PATH': str(node_dir)})
         else:
             run.assert_not_called()
         self.assertEqual(stderr.getvalue(), '')
@@ -140,7 +142,7 @@ class DoctorTests(unittest.TestCase):
             with self.subTest(content=content):
                 if content is not None:
                     override.write_text(content, encoding='utf-8')
-                checks = self.run_doctor(expected_exit=1)
+                checks = self.run_doctor(expected_exit=1, expect_probe=False)
                 self.assertEqual(checks['agents_registry']['status'], 'fail')
                 self.assertIn('ACP_AGENTS_JSON', checks['agents_registry']['remediation'])
                 self.assertEqual(checks['adapter']['status'], 'fail')
@@ -186,43 +188,49 @@ class DoctorTests(unittest.TestCase):
         self.executable(self.bin / 'pi-acp')  # on parent PATH
         self.adapter.unlink()  # no repo-local fallback
         self.write_registry(self.registry, ['pi-acp'], env={'PATH': '/nonexistent-doctor-dir'})
-        adapter = self.run_doctor(expected_exit=1)['adapter']
-        self.assertEqual(adapter['status'], 'fail')
+        checks = self.run_doctor(expected_exit=1, expect_probe=False)
+        self.assertEqual(checks['adapter']['status'], 'fail')
+        self.assertEqual(checks['node']['status'], 'fail')
+        self.assertIn('effective PATH', checks['node']['detail'])
 
     def test_registry_path_override_including_adapter_passes(self):
         custom = self.root / 'custom-bin'
         custom.mkdir()
         self.executable(custom / 'pi-acp')
         self.executable(custom / 'pi')  # Pi resolves on the same effective PATH
+        self.executable(custom / 'node')
+        (self.bin / 'node').unlink()
         self.adapter.unlink()
         self.write_registry(self.registry, ['pi-acp'], env={'PATH': '$DOCTOR_CUSTOM_BIN'})
         os.environ['DOCTOR_CUSTOM_BIN'] = str(custom)
-        adapter = self.run_doctor()['adapter']
-        self.assertEqual(adapter['status'], 'pass')
-        self.assertEqual(adapter['detail'], str(custom / 'pi-acp'))
+        checks = self.run_doctor(node_dir=custom)
+        self.assertEqual(checks['adapter']['status'], 'pass')
+        self.assertEqual(checks['adapter']['detail'], str(custom / 'pi-acp'))
+        self.assertEqual(checks['node']['status'], 'pass')
 
     def test_pi_only_on_registry_path_passes_with_resolved_detail(self):
         (self.bin / 'pi').unlink()  # absent from parent PATH
         custom = self.root / 'custom-bin'
         custom.mkdir()
         self.executable(custom / 'pi')
+        self.executable(custom / 'node')
         self.write_registry(self.registry, ['pi-acp'], env={'PATH': '$DOCTOR_CUSTOM_BIN'})
         os.environ['DOCTOR_CUSTOM_BIN'] = str(custom)
-        pi = self.run_doctor()['pi']
+        pi = self.run_doctor(node_dir=custom)['pi']
         self.assertEqual(pi['status'], 'pass')
         self.assertEqual(pi['detail'], str(custom / 'pi'))
 
     def test_pi_only_on_parent_path_fails_when_registry_path_excludes_it(self):
         # bin/pi exists on parent PATH, but the adapter child would not see it.
         self.write_registry(self.registry, ['pi-acp'], env={'PATH': '/nonexistent-doctor-dir'})
-        pi = self.run_doctor(expected_exit=1)['pi']
+        pi = self.run_doctor(expected_exit=1, expect_probe=False)['pi']
         self.assertEqual(pi['status'], 'fail')
         self.assertIn('effective PATH', pi['detail'])
         self.assertIn('effective PATH', pi['remediation'])
 
     def test_pi_not_passed_from_parent_path_when_registry_invalid(self):
         self.registry.write_text('not json', encoding='utf-8')
-        pi = self.run_doctor(expected_exit=1)['pi']
+        pi = self.run_doctor(expected_exit=1, expect_probe=False)['pi']
         self.assertEqual(pi['status'], 'fail')
         self.assertIn('Cannot verify Pi', pi['detail'])
 
@@ -231,8 +239,9 @@ class DoctorTests(unittest.TestCase):
         custom = self.root / 'private-pi-name'
         custom.mkdir()
         self.executable(custom / 'pi')
+        self.executable(custom / 'node')
         self.write_registry(self.registry, ['pi-acp'], env={'PATH': str(custom)})
-        pi = self.run_doctor()['pi']
+        pi = self.run_doctor(node_dir=custom)['pi']
         self.assertEqual(pi['status'], 'pass')
         self.assertNotIn('private-pi-name', pi['detail'])
         self.assertIn('path withheld', pi['detail'])
@@ -313,7 +322,7 @@ class DoctorTests(unittest.TestCase):
                 self.assertEqual(node['status'], 'fail')
                 self.assertIn('Install Node.js', node['remediation'])
         (self.bin / 'node').unlink()
-        self.assertEqual(self.run_doctor(expected_exit=1)['node']['status'], 'fail')
+        self.assertEqual(self.run_doctor(expected_exit=1, expect_probe=False)['node']['status'], 'fail')
 
     def test_adapter_path_with_known_credential_is_withheld(self):
         os.environ['PROVIDER_TOKEN'] = 'private-adapter-name'
@@ -326,7 +335,7 @@ class DoctorTests(unittest.TestCase):
 
     def test_cli_does_not_create_files_launch_pi_or_run_registry_hooks(self):
         source = Path(cli.__file__).resolve().parent
-        for name in ('pi_subagent.py', 'acp_session.py', 'acp.py'):
+        for name in ('pi_subagent.py', 'acp_session.py', 'acp.py', 'lane_policy.py'):
             shutil.copyfile(source / name, self.root / name)
         self.executable(self.bin / 'node',
                         '[ "$#" -eq 1 ] && [ "$1" = --version ] && [ -z "${PROVIDER_TOKEN+x}" ] || exit 78\n'

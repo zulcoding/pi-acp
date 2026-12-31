@@ -1,5 +1,5 @@
 import io, json, sys, time, unittest
-from acp import ACPClient
+from acp import ACPClient, COALESCE_MAX_BYTES, COALESCE_MAX_CHUNKS, REDACTION_MAX_FRAMES
 
 def client(permission='ask', scope='mutating'):
     out = io.StringIO()
@@ -40,6 +40,23 @@ class PermissionScope(unittest.TestCase):
         c._handle_agent_request(perm_req(1, 'read'))
         self.assertEqual(len(c.pending_permissions), 1)
 
+    def test_ambiguous_allow_once_fails_closed_in_ask_and_auto_modes(self):
+        for permission, scope, kind in (('ask', 'all', 'edit'), ('ask', 'mutating', 'read'), ('allow', 'all', 'edit')):
+            for with_reject in (True, False):
+                with self.subTest(permission=permission, scope=scope, with_reject=with_reject):
+                    c, out = client(permission, scope)
+                    req = perm_req(1, kind)
+                    opts = req['params']['options']
+                    if not with_reject:
+                        opts.pop()
+                    opts[0]['name'] = 'allow local read'
+                    opts.append(dict(optionId='b', kind='allow_once', name='allow remote write'))
+                    c._handle_agent_request(req)
+                    expected = dict(outcome='selected', optionId='r') if with_reject else dict(outcome='cancelled')
+                    self.assertEqual(c.sent[0]['result']['outcome'], expected)
+                    self.assertFalse(c.pending_permission_list())
+                    self.assertNotIn('permission_pending', out.getvalue())
+
     def test_deny_unchanged_by_scope(self):
         c, _ = client(permission='deny')
         c._handle_agent_request(perm_req(1, 'read'))
@@ -66,6 +83,31 @@ class Coalesce(unittest.TestCase):
         rows = [json.loads(l) for l in out.getvalue().splitlines()]
         self.assertEqual(len(rows), 2)  # 32-chunk bound + remainder
         self.assertEqual(sum(len(r['data']['content']['text']) for r in rows), 40)
+
+    def test_credentials_crossing_chunk_and_byte_boundaries_are_not_logged(self):
+        for kind in ('message', 'thought', 'user_message'):
+            for chunks in (
+                ['x '] * (COALESCE_MAX_CHUNKS - 1) + ['Authorization: Bearer ', 'fixture-token'],
+                ['x '] * (COALESCE_MAX_CHUNKS - 1) + ['api_', 'key=fixture-token'],
+                [' ' * (COALESCE_MAX_BYTES - 4) + 'api_key=fixture-token'],
+            ):
+                with self.subTest(kind=kind, chunks=len(chunks)):
+                    c, out = client()
+                    for text in chunks:
+                        c._emit(kind, dict(content=dict(type='text', text=text)))
+                    self.assertEqual(out.getvalue(), '')  # no raw prefix written early
+                    c.flush_events()
+                    self.assertNotIn('fixture-token', out.getvalue())
+                    self.assertIn('[redacted]', out.getvalue())
+
+    def test_over_budget_contiguous_run_is_omitted_not_partially_logged(self):
+        c, out = client()
+        for _ in range(REDACTION_MAX_FRAMES + 1):
+            c._emit('message', dict(content=dict(type='text', text='private-prefix' * 580)))
+        c.flush_events()
+        self.assertNotIn('private-prefix', out.getvalue())
+        self.assertEqual(json.loads(out.getvalue())['data']['content']['text'], '[redacted]')
+
 
 class LoudFail(unittest.TestCase):
     def test_adapter_exit_event_on_eof(self):

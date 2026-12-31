@@ -72,4 +72,43 @@ class T(unittest.TestCase):
    return dict(configOptions=[])  # setter ack without verified report
   c.request=req
   with self.assertRaises(ValueError): c.new_session('/tmp','sonnet',30)
+
+class AtomicEvidence(unittest.TestCase):
+ def test_new_and_load_reject_conflicting_setup_or_setter_reports(self):
+  good = [dict(id='model', currentValue='sonnet'), dict(id='effort', currentValue='max')]
+  wrong_model = [dict(id='model', currentValue='opus'), good[1]]
+  for method in ('new_session', 'load_session'):
+   for setup, setter in (
+    (dict(configOptions=good, models=dict(currentModelId='opus')), None),
+    (dict(configOptions=good+[dict(id='model', currentValue='opus')]), None),
+    (dict(configOptions=good+[dict(id='model', currentValue=None)]), None),
+    (dict(configOptions=good+[dict(id='reasoning', currentValue='high')]), None),
+    (dict(configOptions=good, modes=dict(currentModeId='high')), None),
+    (dict(configOptions=good[:1]), dict(configOptions=wrong_model)),
+    (dict(configOptions=good[:1]), dict(configOptions=good, currentModeId='high')),
+    (dict(configOptions=good[:1]), dict(configOptions=good, currentModelId='opus')),
+    (dict(configOptions=good[:1]), dict(configOptions=good[1:])),
+   ):
+    with self.subTest(method=method, setup=setup, setter=setter):
+     c=ACPClient('pi',{},io.StringIO(),thought_level='max')
+     c.capabilities={'loadSession':True, 'sessionCapabilities':{'options':{}}}
+     calls=[]
+     def request(m,p,t):
+      calls.append(m)
+      if m=='session/options': return dict(configOptions=OPTS)
+      if m in ('session/new','session/load'): return dict(setup,sessionId='s1')
+      return setter
+     c.request=request
+     args=('/tmp','sonnet',30) if method=='new_session' else ('s1','/tmp','sonnet',30)
+     with self.assertRaises(ValueError): getattr(c,method)(*args)
+     self.assertFalse(c.session_model.get('model_verified'))
+     self.assertNotIn('session/prompt',calls)
+
+ def test_codex_legacy_effort_suffix_does_not_mask_a_different_base_model(self):
+  c=ACPClient('codex',{},io.StringIO())
+  cfg=[dict(id='model',currentValue='good')]
+  self.assertEqual(c._reported_model(dict(configOptions=cfg,currentModelId='good[high]')),'good')
+  with self.assertRaisesRegex(ValueError,'contradictory'):
+   c._reported_model(dict(configOptions=cfg,currentModelId='other[high]'))
+
 if __name__=='__main__': unittest.main()
