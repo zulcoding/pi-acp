@@ -182,6 +182,63 @@ class AtomicEvidence(unittest.TestCase):
   c._apply_config_update_locked(dict(sessionUpdate='current_mode_update',currentModeId='high'),audit)
   self.assertEqual(c.config_snapshot(),{})
 
+ def test_setter_response_and_conflicting_snapshot_batch_is_wire_ordered(self):
+  c=ACPClient('pi',{},io.StringIO(),thought_level='high')
+  c._setup_pending=True
+  c.session_id='s1'
+  c._reader_sequence=10
+  c.pending={1:[threading.Event(),None,None,None,'session/set_model',None,None]}
+  wire=queue.Queue()
+  c.proc=SimpleNamespace(stdout=iter(wire.get,None))
+  reader=threading.Thread(target=c._reader,daemon=True); reader.start()
+  try:
+   wire.put(json.dumps(dict(jsonrpc='2.0',id=1,result=dict(
+    models=dict(currentModelId='gpt-6.2-sol'),configOptions=[dict(id='effort',currentValue='high')]))))
+   wire.put(json.dumps(dict(jsonrpc='2.0',method='session/update',params=dict(sessionId='s1',update=dict(
+    sessionUpdate='config_option_update',configOptions=[dict(id='model',currentValue='different-model'),
+     dict(id='effort',currentValue='high')])))))
+   # Reader sequence is assigned at receipt, before request waiter scheduling.
+   import time
+   deadline=time.monotonic()+2
+   while time.monotonic()<deadline:
+    with c.lock:
+     ready=len(c._setup_evidence)==2
+    if ready: break
+    time.sleep(.001)
+   with c.lock:
+    evidence=list(c._setup_evidence)
+   self.assertEqual([x[0] for x in evidence],[11,12])
+   self.assertEqual([x[1] for x in evidence],['setter','update'])
+  finally:
+   wire.put(None); reader.join(2)
+   self.assertFalse(reader.is_alive())
+
+ def test_setter_replay_preserves_legacy_model_aliases(self):
+  for field in ('currentModelId','models'):
+   c=ACPClient('pi',{},io.StringIO(),thought_level='high')
+   c.capabilities={'sessionCapabilities':{'options':{}}}
+   c.session_options_supported=False; c.pre_session_options=None
+   def request(m,p,t):
+    if m=='session/new': return dict(sessionId='s1',configOptions=[dict(id='model',currentValue='base')])
+    model=dict(currentModelId='gpt-6.2-sol') if field=='currentModelId' else dict(models=dict(currentModelId='gpt-6.2-sol'))
+    return dict(model,configOptions=[dict(id='effort',currentValue='high')])
+   c.request=request
+   c.new_session('/tmp','gpt-6.2-sol',30)
+   self.assertTrue(c.session_model['thought_level_verified'])
+   self.assertEqual(c.config_snapshot().get('model'),'gpt-6.2-sol')
+
+ def test_setup_mode_update_preserves_verified_high_baseline_and_low_blocks(self):
+  c=ACPClient('pi',{},io.StringIO(),thought_level='high')
+  c.capabilities={'sessionCapabilities':{'options':{}}}
+  c.request=lambda m,p,t: dict(configOptions=OPTS) if m=='session/options' else dict(
+   sessionId='s1',configOptions=[dict(id='model',currentValue='sonnet'),dict(id='effort',currentValue='high')])
+  c.new_session('/tmp','sonnet',30)
+  audit=dict(effective='sonnet',thought_option_id='effort')
+  c._apply_config_update_locked(dict(sessionUpdate='current_mode_update',currentModeId='high'),audit)
+  self.assertEqual(c.config_snapshot().get('effort'),'high')
+  c._apply_config_update_locked(dict(sessionUpdate='current_mode_update',currentModeId='low'),audit)
+  self.assertNotEqual(c.config_snapshot().get('effort'),'high')
+
  def test_setup_snapshot_conflict_in_same_batch_fails_before_prompt(self):
   for method in ('new_session', 'load_session'):
    with self.subTest(method=method):

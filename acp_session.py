@@ -236,6 +236,8 @@ def provider_rejection(text):
         return 'upstream_503'
     if re.search(r'(?<![\w./-])(?:401|403)(?![\w/-]|\.\w)|unauthori[sz]ed|forbidden', text, re.I):
         return 'adapter_error'
+    if re.search(r'\bHTTP(?:/\d(?:\.\d)?)?\s*\d{3}\b|\b\d{3}\s+(?:Bad Request|Payment Required|Unprocessable Entity|Client Error)\b', text, re.I):
+        return 'adapter_error'
     return None
 
 
